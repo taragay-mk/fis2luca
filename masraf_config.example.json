@@ -1,0 +1,42 @@
+{
+  "firma_adi": "Örnek Ticaret A.Ş.",
+  "fis_aciklama": "Masraf Beyanı",
+  "evrak_no": 1,
+  "belge_turu": "MF",
+  "para_birimi": "TRY",
+  "karsi_hesap": "335.01.0002",
+  "karsi_hesap_aciklama": "Personel masraf avansı / cari hesap",
+  "knv_kategori": "konaklama",
+  "knv_aciklama": "Konaklama vergisi giderleri",
+  "kategoriler": {
+    "yemek_ikram": {
+      "hesap": "770.01.0005",
+      "aciklama": "Yemek, kafe ve ikram fişleri",
+      "ipucu": "Restoran, kafe, kahve, tatlı, market gıda, su, ikram"
+    },
+    "konaklama": {
+      "hesap": "770.02.0019",
+      "aciklama": "Seyahat ve konaklama giderleri",
+      "ipucu": "Otel, konaklama faturası veya konaklama vergisi (KNV) içeren fişler"
+    },
+    "akaryakit": {
+      "hesap": "770.02.0007",
+      "aciklama": "Binek araç yakıt giderleri",
+      "ipucu": "Akaryakıt istasyonu, benzin, motorin fişleri"
+    }
+  },
+  "kdv_hesaplari": {
+    "1": {
+      "hesap": "191.01.01",
+      "aciklama": "%1 oranlı yurtiçi tevkifatsız alımlara ait indirilecek KDV"
+    },
+    "10": {
+      "hesap": "191.01.10",
+      "aciklama": "%10 oranlı yurtiçi tevkifatsız alımlara ait indirilecek KDV"
+    },
+    "20": {
+      "hesap": "191.01.20",
+      "aciklama": "%20 oranlı yurtiçi tevkifatsız alımlara ait indirilecek KDV"
+    }
+  }
+}

@@ -1,0 +1,31 @@
+# Python / uv
+__pycache__/
+*.py[cod]
+.venv/
+dist/
+build/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# Çalışma verileri, fiş görselleri ve şirket özel yapılandırmaları (Public repo güvenliği)
+*.xlsx
+*.xls
+*.csv
+*.pdf
+*.zip
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.log
+*_config.json
+!masraf_config.example.json
+firma*.json
+fis_ozet_*.json
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
