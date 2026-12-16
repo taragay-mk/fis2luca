@@ -1,5 +1,5 @@
 # Luca Fiş Aktarım – Devir Dosyası
-**Skill / Araç:** `fis-to-luca-masraf-beyani` v1.6
+**Skill / Araç:** `fis-to-luca-masraf-beyani` v1.7
 **Son güncelleme:** 2026-12-16
 **Durum:** Aktif, GPU-only iki turlu triyaj & çoklu şirket JSON desteği doğrulandı
 
@@ -117,16 +117,18 @@ Farklı şirketler, alt hesap kodları, yeni gider türleri (ör. akaryakıt, ka
 
 > **Donanım Gereksinimi:** NVIDIA GPU (en az 6 GB VRAM, CUDA 13 uyumlu güncel sürücü). Script GPU-only `paddlepaddle-gpu` ve yerel Ollama kullanır.
 
-### 1) Sistem Araçları (`git`, `uv`, `poppler`, `Ollama`)
+### 1) Sistem Araçları (`git`, `uv`, `Ollama`)
+
+> PDF render işlemi `pypdfium2` (Google PDFium wheel) ile otomatik yapılır; harici Poppler kurulumu gerekmez.
 
 #### Linux (CachyOS / Arch)
 ```bash
-sudo pacman -S git uv poppler ollama
+sudo pacman -S git uv ollama
 ```
 
 #### Linux (Ubuntu / Debian)
 ```bash
-sudo apt update && sudo apt install -y git poppler-utils curl
+sudo apt update && sudo apt install -y git curl
 curl -LsSf https://astral.sh/uv/install.sh | sh
 curl -fsSL https://ollama.com/install.sh | sh
 ```
@@ -135,10 +137,9 @@ curl -fsSL https://ollama.com/install.sh | sh
 ```powershell
 winget install --id=Git.Git -e
 winget install --id=astral-sh.uv -e
-winget install --id=oschwartz10612.Poppler -e
 winget install --id=Ollama.Ollama -e
 ```
-*(Windows'ta kurulumdan sonra PowerShell'i yeniden başlatıp `pdftoppm -v` ve `uv --version` komutlarının çalıştığını doğrulayın.)*
+*(Windows'ta kurulumdan sonra PowerShell'i yeniden başlatıp `uv --version` komutunun çalıştığını doğrulayın.)*
 
 ---
 
@@ -203,7 +204,8 @@ uv run fis_to_luca.py --from-json fis_ozet_masraf_beyani.json --config ./firma_b
 ## 10. Geliştirme Testleri
 
 ```bash
-uv run --python 3.12 --with pytest --with pandas --with openpyxl --with pillow --with requests pytest -v
+uv run --python 3.12 --with pytest --with ruff --with pypdfium2 --with pandas --with openpyxl --with pillow --with requests ruff check .
+uv run --python 3.12 --with pytest --with ruff --with pypdfium2 --with pandas --with openpyxl --with pillow --with requests pytest -v
 ```
 
 ## 11. Lisans

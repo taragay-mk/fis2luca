@@ -1,4 +1,4 @@
-"""Unit tests for fis_to_luca accounting, KNV, EA- tagging, and config rules."""
+"""Unit tests for fis_to_luca accounting, KNV, EA- tagging, PDFium rendering, and config rules."""
 
 from __future__ import annotations
 
@@ -6,6 +6,8 @@ import json
 import sys
 from decimal import Decimal
 from pathlib import Path
+
+from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -30,7 +32,7 @@ def test_validate_slip_single_and_multirate() -> None:
     }
     assert fl.validate_slip(ok_single, valid_rates) == []
 
-    # Citlekci multi-rate invariant (even if unused right-hand gross column is noisy)
+    # Multi-rate invariant check (even when unused right-hand gross column is noisy)
     ok_multi = {
         "gross_total": 4849.89,
         "kdv_total": 271.88,
@@ -101,7 +103,6 @@ def test_build_luca_rows_knv_770_and_ea_tagging() -> None:
     assert set(df["Evrak No"]) == {1}
     assert set(df["Belge Türü"]) == {"MF"}
 
-    # Hotel matrah + KNV separate row under 770.02.0019
     hotel_rows = df[df["Hesap Kodu"] == "770.02.0019"]
     assert list(hotel_rows["Borç"]) == [5405.41, 54.05]
     assert list(hotel_rows["Detay Açıklama"]) == [
@@ -109,12 +110,10 @@ def test_build_luca_rows_knv_770_and_ea_tagging() -> None:
         "Konaklama vergisi giderleri",
     ]
 
-    # EA- prefix on e-Arsiv rows
     ea_rows = df[df["Detay Açıklama"].str.startswith("EA-")]
     assert len(ea_rows) == 3
     assert set(ea_rows["Hesap Kodu"]) == {"740.01.0103", "191.108.01", "191.108.20"}
 
-    # Balance
     borc = sum(Decimal(str(x)) for x in df["Borç"].dropna())
     alacak = sum(Decimal(str(x)) for x in df["Alacak"].dropna())
     assert borc == alacak == Decimal("14359.89")
@@ -130,7 +129,7 @@ def test_custom_company_config(tmp_path: Path) -> None:
     cfg = fl.load_config(str(cfg_path))
     ocr_prompt, _v, schema = fl.build_prompt_and_schema(cfg)
     assert "akaryakit" in schema["properties"]["category"]["enum"]
-    assert "770.02.0007" not in ocr_prompt  # prompt uses hints, not account codes
+    assert "770.02.0007" not in ocr_prompt
     assert "Akaryakıt istasyonu" in ocr_prompt
 
     items = [
@@ -149,3 +148,17 @@ def test_custom_company_config(tmp_path: Path) -> None:
     rows = fl.build_luca_rows(items, cfg)
     df = fl.build_df(rows, "2026/12/0001", "15.12.2026", cfg)
     assert list(df["Hesap Kodu"]) == ["770.02.0007", "191.01.20", "335.01.0002"]
+
+
+def test_pypdfium2_render_and_collect(tmp_path: Path) -> None:
+    pdf_path = tmp_path / "slip.pdf"
+    Image.new("RGB", (200, 400), color="white").save(pdf_path, "PDF")
+
+    docs = fl.collect_documents([pdf_path], tmp_path / "work", dpi=80)
+    assert len(docs) == 1
+    assert docs[0]["img_r1"].exists()
+
+    hires = fl.render_hires_for_doc(docs[0], tmp_path / "work", dpi=200)
+    assert hires.exists()
+    with Image.open(hires) as im:
+        assert im.width > 400
