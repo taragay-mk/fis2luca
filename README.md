@@ -109,7 +109,7 @@ Farklı şirketler, alt hesap kodları, yeni gider türleri (ör. akaryakıt, ka
   - **Düşük kalite / durdurma eşikleri:** Belge başı OCR süresi `> 3.5s` ise süreç anında kesilir ve atlanır; `avg_conf < 0.93` veya zayıf kutu oranı (`< 0.85`) `> %12` ise veya `Decimal` KDV/tutar doğrulaması başarısızsa belge **Personel Uyarı Listesi**'ne alınır.
 - **Tur 2 (İsteğe Bağlı, hedef ≤ 45 sn/belge):**
   - Tur 1 bitince atlanan belgeler için kullanıcıya sorulur (`--round2 ask|auto|skip`).
-  - Onaylanırsa `gemma4:e4b` VRAM'den indirilir, atlanan belgelerin yalnızca Tur 1'de konumu belirlenen **alt KDV özet + Genel Toplam bölgesi** `200 DPI` + kontrast artırma ile kırpılıp Tur 1 üst bilgi ipuçlarıyla birlikte `qwen3.5-9b-uncensored` Vision (GPU) modeline verilir.
+  - Onaylanırsa `gemma4:e4b` VRAM'den indirilir, atlanan belgelerin yalnızca Tur 1'de konumu belirlenen **alt KDV özet + Genel Toplam bölgesi** `300 DPI` + kontrast artırma ile kırpılıp Tur 1 üst bilgi ipuçlarıyla birlikte `qwen3.5-9b-uncensored` Vision (GPU) modeline verilir.
   - Tur 2'de `45s` zaman aşımını aşan veya KDV/tutar kontrolünden hâlâ geçemeyen çok düşük kaliteli belgeler Excel'e dahil edilmez, **Manuel İşlem Gerekli** listesine ve yan `.json` dosyasına yazılır.
 - **KDV ayrıştırma & Mükerrer:** Her fişte KDV birebir alınır (`matrah = brüt - KDV - KNV`); çok oranlı fişlerde kuruş farkı son orana yüklenir. `Fiş No + Tarih + Tutar` mükerrer kontrolü yapılır.
 
