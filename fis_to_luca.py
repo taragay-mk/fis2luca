@@ -1255,13 +1255,9 @@ def run_round2_vision_stage(
         hires_img = render_hires_for_doc(doc, work_dir, dpi=300)
         ocr_m = doc.get("ocr_metrics") or {}
         enhance = ocr_m.get("avg_conf", 1.0) < 0.94 or ocr_m.get("low_conf_ratio", 0.0) > 0.08
-        b64 = crop_summary_b64(
-            hires_img, y_range=doc.get("summary_y_range", [0.40, 0.90]), max_w=1200, enhance=enhance
-        )
+        b64 = crop_summary_b64(hires_img, y_range=doc.get("summary_y_range", [0.40, 0.90]), max_w=1200, enhance=enhance)
         header_lines = "\n".join(doc.get("ocr_text", "").splitlines()[:12])
-        prompt = vision_bottom_prompt + (
-            f"\n\nTUR 1 ÜST BİLGİ / FİŞ BAŞLIĞI:\n{header_lines}" if header_lines else ""
-        )
+        prompt = vision_bottom_prompt + (f"\n\nTUR 1 ÜST BİLGİ / FİŞ BAŞLIĞI:\n{header_lines}" if header_lines else "")
 
         t0 = time.perf_counter()
         try:
@@ -1277,9 +1273,7 @@ def run_round2_vision_stage(
         except Exception as exc:
             msg = f"Tur 2 hata ({type(exc).__name__}) — manuel işlenmeli"
             manual_docs.append({"file": doc["label"], "reason": msg})
-            pbar.log(
-                f"[TUR2 {idx}/{len(skipped_docs)}] HATA ({type(exc).__name__}): {doc['label']} -> MANUEL İŞLEM"
-            )
+            pbar.log(f"[TUR2 {idx}/{len(skipped_docs)}] HATA ({type(exc).__name__}): {doc['label']} -> MANUEL İŞLEM")
             continue
 
         dt = time.perf_counter() - t0
@@ -1421,8 +1415,7 @@ def _format_batch_rows(
             )
         else:
             lines.append(
-                f"[{idx}] {fname} | {merchant} | Brut={it.get('gross_total')} | "
-                f"Atanan={it.get('category')} | {hint}"
+                f"[{idx}] {fname} | {merchant} | Brut={it.get('gross_total')} | Atanan={it.get('category')} | {hint}"
             )
     return "\n".join(lines)
 
@@ -1437,9 +1430,7 @@ def advise_unusual_expenses(
     if not items:
         return []
     cats = cfg["kategoriler"]
-    cats_desc = "\n".join(
-        f"- {k} ({v['hesap']}): {v['aciklama']} [{v.get('ipucu', '')}]" for k, v in cats.items()
-    )
+    cats_desc = "\n".join(f"- {k} ({v['hesap']}): {v['aciklama']} [{v.get('ipucu', '')}]" for k, v in cats.items())
     rows_summary = _format_batch_rows(items, hints_by_file, include_dates=True)
 
     adv_schema = {
