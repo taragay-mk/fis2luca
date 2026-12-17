@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
+import zipfile
 from decimal import Decimal
 from pathlib import Path
 
@@ -162,3 +163,153 @@ def test_pypdfium2_render_and_collect(tmp_path: Path) -> None:
     assert hires.exists()
     with Image.open(hires) as im:
         assert im.width > 400
+
+
+def test_reconcile_slip_single_multirate_and_pos_lines() -> None:
+    valid_rates = {1, 10, 20}
+
+    # 1) Single-rate misread (%01 -> 201 misread as 10%)
+    single_bad_rate = {
+        "gross_total": 230.0,
+        "kdv_total": 2.28,
+        "konaklama_vergisi": 0.0,
+        "kdv_breakdown": [{"rate": 10, "kdv": 2.28, "gross": 230.0}],
+    }
+    assert fl.finalize_slip(single_bad_rate, "ET | 201 *230,00\nKDV | *2,28\nTOP | *230,00", valid_rates) == []
+    assert single_bad_rate["kdv_breakdown"] == [{"rate": 1, "kdv": 2.28, "gross": 230.0}]
+
+    # 2) Multi-rate LLM breakdown with right gross split but wrong mental KDV math
+    multi_bad_kdv = {
+        "gross_total": 240.0,
+        "kdv_total": 13.72,
+        "konaklama_vergisi": 0.0,
+        "kdv_breakdown": [
+            {"rate": 10, "kdv": 14.0, "gross": 140.0},
+            {"rate": 1, "kdv": 0.0, "gross": 100.0},
+        ],
+    }
+    assert fl.finalize_slip(multi_bad_kdv, "", valid_rates) == []
+    assert multi_bad_kdv["kdv_breakdown"] == [
+        {"rate": 1, "kdv": 0.99, "gross": 100.0},
+        {"rate": 10, "kdv": 12.73, "gross": 140.0},
+    ]
+
+    # 3) POS line-item extraction with OCR '%' misreads (801/901 -> %01, 810 -> %10)
+    pos_ocr = (
+        "SAKA SU 0,5 LT | %01 | *50,00\n"
+        "KARPUZ AROMALI | 901[?0.77] | *70,00\n"
+        "REDBULL 250 ML | 810[?0.77] | *100,00\n"
+        "OYUNCAK ARABA | %20 | *500,00\n"
+        "TOPKDV | *93,61\n"
+        "TOPLAM | *720,00\n"
+        "EKÜ NO:0003 | Z NO:5070\n"
+    )
+    pos_slip = {
+        "gross_total": 720.0,
+        "kdv_total": 93.61,
+        "konaklama_vergisi": 0.0,
+        "is_e_arsiv": True,
+        "kdv_breakdown": [{"rate": 1, "kdv": 50.0, "gross": 50.0}],
+    }
+    assert fl.finalize_slip(pos_slip, pos_ocr, valid_rates) == []
+    assert pos_slip["is_e_arsiv"] is False
+    assert pos_slip["kdv_breakdown"] == [
+        {"rate": 1, "kdv": 1.19, "gross": 120.0},
+        {"rate": 10, "kdv": 9.09, "gross": 100.0},
+        {"rate": 20, "kdv": 83.33, "gross": 500.0},
+    ]
+
+
+def test_pdf_scale_caps_huge_whatsapp_scans_and_summary_range() -> None:
+    # 1382x4196 pts at 300 DPI would be ~100.7 MP; _compute_pdf_scale must cap width <= 1600
+    scale = fl._compute_pdf_scale(1382.0, 4196.0, dpi=300, max_width=1600)
+    assert int(1382.0 * scale) <= 1600
+
+    # Without KDV table, summary range must expand up to include rate lines
+    yr_no_table = fl._find_summary_y_range([(0.70, 0.78)], rate_ys=[(0.50, 0.55)], has_table=False)
+    assert yr_no_table[0] <= 0.48 and yr_no_table[1] >= 0.80
+
+    # With KDV table, keep tight crop around table
+    yr_table = fl._find_summary_y_range([(0.81, 0.90)], rate_ys=[(0.26, 0.28)], has_table=True)
+    assert yr_table[0] >= 0.75
+
+
+def test_structured_corrections_and_rebalance() -> None:
+    cfg = fl.load_config(None)
+    items = [
+        {
+            "_file": "a.pdf",
+            "category": "yemek_ikram",
+            "gross_total": 600.0,
+            "kdv_total": 100.0,
+            "konaklama_vergisi": 0.0,
+            "kdv_breakdown": [{"rate": 20, "kdv": 100.0, "gross": 600.0}],
+        },
+        {
+            "_file": "b.pdf",
+            "category": "yemek_ikram",
+            "gross_total": 220.0,
+            "kdv_total": 20.0,
+            "konaklama_vergisi": 0.0,
+            "kdv_breakdown": [{"rate": 10, "kdv": 20.0, "gross": 220.0}],
+        },
+    ]
+    updates = fl.parse_structured_corrections("1=740.02.0015, 2 sil", items, cfg)
+    assert updates == [
+        {"index": 1, "action": "reclassify", "category": "is_makinesi"},
+        {"index": 2, "action": "exclude", "category": ""},
+    ]
+    new_items, manual_docs, logs = fl.apply_corrections(updates, items, [], cfg)
+    assert len(new_items) == 1
+    assert new_items[0]["category"] == "is_makinesi"
+    assert len(manual_docs) == 1 and manual_docs[0]["file"] == "b.pdf"
+    assert len(logs) == 2
+
+    df = fl.build_df(fl.build_luca_rows(new_items, cfg), "2026/11/0001", "30.11.2026", cfg)
+    assert list(df["Hesap Kodu"]) == ["740.02.0015", "191.108.20", "336.01.0019"]
+
+
+def test_recursive_folder_and_one_level_zip_in_zip(tmp_path: Path) -> None:
+    img_a = tmp_path / "a.png"
+    img_b = tmp_path / "b.png"
+    img_too_deep = tmp_path / "too_deep.png"
+    for p in (img_a, img_b, img_too_deep):
+        Image.new("RGB", (40, 40), color="white").save(p)
+
+    # Depth 2 zip (inside depth 1 zip) must NOT be extracted
+    deep_zip = tmp_path / "deep.zip"
+    with zipfile.ZipFile(deep_zip, "w") as zf:
+        zf.write(img_too_deep, arcname="too_deep.png")
+
+    # Depth 1 zip inside outer zip, containing a nested folder
+    inner_zip = tmp_path / "inner.zip"
+    with zipfile.ZipFile(inner_zip, "w") as zf:
+        zf.write(img_b, arcname="sub/b.png")
+        zf.write(deep_zip, arcname="deep.zip")
+
+    # Depth 0 outer zip inside a subfolder
+    folder = tmp_path / "batch10"
+    (folder / "nested").mkdir(parents=True)
+    outer_zip = folder / "nested" / "outer.zip"
+    with zipfile.ZipFile(outer_zip, "w") as zf:
+        zf.write(img_a, arcname="top/a.png")
+        zf.write(inner_zip, arcname="zips/inner.zip")
+
+    docs = fl.collect_documents([folder], tmp_path / "work", dpi=80)
+    labels = sorted(d["label"] for d in docs)
+    assert labels == ["a.png", "b.png"]
+
+
+def test_deduplicate_items_and_progress_bar() -> None:
+    items = [
+        {"_file": "scan.pdf#1", "fis_no": "0001", "date": "12.10.2026", "gross_total": 230.0},
+        {"_file": "scan.pdf#2", "fis_no": "0001", "date": "12.10.2026", "gross_total": 230.0},
+        {"_file": "other.pdf", "fis_no": "0002", "date": "12.10.2026", "gross_total": 450.0},
+    ]
+    unique, dropped = fl.deduplicate_items(items)
+    assert [u["_file"] for u in unique] == ["scan.pdf#1", "other.pdf"]
+    assert len(dropped) == 1 and dropped[0]["file"] == "scan.pdf#2"
+
+    pbar = fl.ProgressBar(2, "Test")
+    pbar.log("[TEST 1/2] OK")
+    assert pbar.done == 1

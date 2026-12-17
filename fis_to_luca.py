@@ -40,6 +40,7 @@ import contextlib
 import copy
 import io
 import json
+import math
 import os
 import queue
 import re
@@ -108,7 +109,10 @@ DEFAULT_CONFIG: dict = {
         "is_makinesi": {
             "hesap": "740.02.0015",
             "aciklama": "İş makinesi bakım onarım giderleri",
-            "ipucu": "İş makinesi bakım, yedek parça ve onarım giderleri",
+            "ipucu": (
+                "İş makinesi bakım, yedek parça, onarım, tamir, anahtar, kilit, hırdavat, nalbur "
+                "ve teknik malzeme giderleri (gıda dışı bakım/onarım)"
+            ),
         },
     },
     "kdv_hesaplari": {
@@ -129,6 +133,25 @@ DEFAULT_CONFIG: dict = {
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
 SUMMARY_KEYWORDS = ("toplam", "topkd", "topkdv", "topknv", "genel top", "kdv tutar", "matrah")
+TABLE_KEYWORDS = ("matrah", "kdv tutar", "kdv %")
+OCR_RATE_MAP: dict[str, int] = {
+    "01": 1,
+    "1": 1,
+    "10": 10,
+    "20": 20,
+    "801": 1,
+    "901": 1,
+    "201": 1,
+    "81": 1,
+    "91": 1,
+    "810": 10,
+    "910": 10,
+    "x10": 10,
+    "210": 10,
+    "820": 20,
+    "920": 20,
+    "220": 20,
+}
 
 
 def dec(v: object) -> Decimal:
@@ -148,6 +171,12 @@ def detect_e_arsiv_text(ocr_text: str) -> bool:
     return bool(
         re.search(r"e[\s\-_]*ar[s\$]iv", norm) or "gmu-507" in norm or "ettn" in norm or "earsivsorgula" in norm
     )
+
+
+def detect_okc_text(ocr_text: str) -> bool:
+    """Return True when OCR text contains classic ÖKC/POS register markers (EKÜ NO / Z NO)."""
+    norm = normalize_ascii(ocr_text)
+    return bool(re.search(r"\b(?:ek[uü]+|fku)\s*no\b|\bz\s*no\b", norm))
 
 
 def load_config(config_path: str | None) -> dict:
@@ -216,17 +245,23 @@ KURALLAR:
 
     ocr_prompt = (
         "Aşağıda bir Türkiye yazar kasa / ÖKC / e-arşiv fişinden PaddleOCR ile çıkarılmış satır hizalı metin var.\n"
-        "Satırlarda `|` sütun ayracıdır, `[?0.xx]` ise düşük OCR güven skorudur.\n" + common + "\nOCR METNİ:\n"
+        "Satırlarda `|` sütun ayracıdır, `[?0.xx]` ise düşük OCR güven skorudur.\n"
+        + common
+        + "7. ÖKC fişlerinde OCR bazen '%' işaretini '8', '9', 'x' veya '2' okuyabilir "
+        "(örn. 801/901/201 -> %01, 81/91 -> %1, 810/910/x10 -> %10, 820/920 -> %20).\n"
+        "   KDV özet tablosu yoksa her ürün satırının tutarını ve oranını kdv_breakdown içine yaz "
+        "(örn. 100 TL %1 ve 140 TL %10).\n"
+        "\nOCR METNİ:\n"
     )
 
     vision_bottom_prompt = (
-        "Aşağıdaki görsel yalnızca fişin/faturanın ALT KDV ÖZET VE GENEL TOPLAM bölümünün "
-        "kontrastı artırılmış yakın çekimidir.\n"
+        "Aşağıdaki görsel fişin/faturanın alt bölümünün (KDV özet tablosu veya ürün satırları + "
+        "TOPKDV/TOPLAM) yakın çekimidir.\n"
         "Üst bilgi (işletme, tarih, belge no, kategori, e-arşiv) Tur 1 OCR metninden aşağıda verilmiştir.\n\n"
-        "Sadece alt KDV özet tablosunu ve GENEL TOPLAM / KDV TUTAR / TOPKNV satırlarını "
-        "dikkatle okuyarak geçerli JSON döndür:\n"
-        "- KDV tablosu sütunları genellikle: KDV Oranı | MATRAH | KDV TUTAR | TUTAR şeklindedir.\n"
-        "- Her satırda MATRAH * oran = KDV TUTAR ve MATRAH + KDV TUTAR = TUTAR olmalıdır.\n"
+        "Alt KDV özet tablosunu veya ürün satırlarındaki KDV oranlarını (%01, %10, %20) ve "
+        "GENEL TOPLAM / TOPKDV / TOPKNV satırlarını dikkatle okuyarak geçerli JSON döndür:\n"
+        "- KDV özet tablosu varsa sütunlar genellikle: KDV Oranı | MATRAH | KDV TUTAR | TUTAR şeklindedir.\n"
+        "- KDV özet tablosu yoksa ürün satırlarındaki oranları (%01, %10, %20) ve tutarları kdv_breakdown'a yaz.\n"
         "- Tüm oranların KDV TUTAR toplamı = kdv_total olmalıdır.\n"
         "- ₺ veya t/L sembolünü rakam sanma!\n" + common
     )
@@ -270,14 +305,20 @@ KURALLAR:
     return ocr_prompt, vision_bottom_prompt, schema
 
 
-def _find_summary_y_range(kdv_ys: list[tuple[float, float]]) -> list[float]:
+def _find_summary_y_range(
+    kdv_ys: list[tuple[float, float]],
+    rate_ys: list[tuple[float, float]] | None = None,
+    has_table: bool = False,
+) -> list[float]:
     if not kdv_ys:
-        return [0.45, 0.88]
-    y_min = max(0.35, min(a for a, _ in kdv_ys) - 0.03)
+        return [0.40, 0.90]
+    y_min = max(0.25, min(a for a, _ in kdv_ys) - 0.04)
     y_max = min(0.95, max(b for _, b in kdv_ys) + 0.05)
-    if y_max - y_min < 0.12:
-        y_min = max(0.35, y_min - 0.04)
-        y_max = min(0.95, y_max + 0.04)
+    if not has_table:
+        y_min = min(y_min, max(0.25, min(a for a, _ in rate_ys) - 0.03)) if rate_ys else max(0.25, y_min - 0.25)
+    if y_max - y_min < 0.14:
+        y_min = max(0.25, y_min - 0.05)
+        y_max = min(0.95, y_max + 0.05)
     return [round(y_min, 3), round(y_max, 3)]
 
 
@@ -291,12 +332,14 @@ def rows_from_paddle_result(res: dict, img_height: int) -> tuple[str, dict]:
             "boxes": 0,
             "avg_conf": 0.0,
             "low_conf_ratio": 1.0,
-            "summary_y_range": [0.45, 0.88],
+            "summary_y_range": [0.40, 0.90],
         }
 
     items = []
     low_count = 0
     kdv_ys: list[tuple[float, float]] = []
+    rate_ys: list[tuple[float, float]] = []
+    has_table = False
     h_ref = max(float(img_height), 1.0)
 
     for txt, sc, box in zip(texts, scores, boxes, strict=True):
@@ -310,8 +353,14 @@ def rows_from_paddle_result(res: dict, img_height: int) -> tuple[str, dict]:
 
         up = normalize_ascii(t_str)
         y_rel = yc / h_ref
-        if 0.35 <= y_rel <= 0.90 and (any(kw in up for kw in SUMMARY_KEYWORDS) or re.search(r"kdv\s*%", up)):
-            kdv_ys.append((y1 / h_ref, y2 / h_ref))
+        if 0.25 <= y_rel <= 0.90:
+            if any(kw in up for kw in TABLE_KEYWORDS) or re.search(r"kdv\s*%", up):
+                has_table = True
+                kdv_ys.append((y1 / h_ref, y2 / h_ref))
+            elif any(kw in up for kw in SUMMARY_KEYWORDS):
+                kdv_ys.append((y1 / h_ref, y2 / h_ref))
+            elif re.match(r"^(?:%\s*0?(?:1|10|20)|[82x](?:01|10|20)|81)\b", up):
+                rate_ys.append((y1 / h_ref, y2 / h_ref))
 
     items.sort(key=lambda t: (t[0], t[1]))
     rows: list[list[tuple[float, float, float, str, float]]] = []
@@ -337,7 +386,7 @@ def rows_from_paddle_result(res: dict, img_height: int) -> tuple[str, dict]:
         "avg_conf": round(sum(x[4] for x in items) / len(items), 4),
         "low_conf_count": low_count,
         "low_conf_ratio": round(low_count / len(items), 4),
-        "summary_y_range": _find_summary_y_range(kdv_ys),
+        "summary_y_range": _find_summary_y_range(kdv_ys, rate_ys, has_table),
     }
     return "\n".join(lines), metrics
 
@@ -470,15 +519,42 @@ class OcrProcessPool:
             self.proc = None
 
 
+def _compute_pdf_scale(
+    pw: float,
+    ph: float,
+    dpi: int,
+    min_width: int | None = None,
+    max_width: int | None = None,
+    max_dpi: int | None = None,
+    max_pixels: int = 25_000_000,
+) -> float:
+    """Compute safe PDF render scale respecting width targets and pixel ceiling."""
+    scale = dpi / 72.0
+    if min_width and pw > 0:
+        scale = max(scale, min_width / pw)
+    if max_dpi:
+        scale = min(scale, max_dpi / 72.0)
+    if max_width and pw > 0:
+        scale = min(scale, max_width / pw)
+    est_pixels = (pw * scale) * (ph * scale)
+    if est_pixels > max_pixels and pw > 0 and ph > 0:
+        scale = min(scale, math.sqrt(max_pixels / (pw * ph)))
+    return max(scale, 0.1)
+
+
 def render_pdf_to_pngs(
     pdf_path: Path,
     out_dir: Path,
     dpi: int,
     page_index: int | None = None,
+    *,
+    min_width: int | None = None,
+    max_width: int | None = None,
+    max_dpi: int | None = None,
+    max_pixels: int = 25_000_000,
 ) -> list[Path]:
     """Render PDF pages sequentially to PNG via pypdfium2 (no Poppler needed)."""
     out_dir.mkdir(parents=True, exist_ok=True)
-    scale = dpi / 72.0
     rendered: list[Path] = []
     doc = pdfium.PdfDocument(str(pdf_path))
     try:
@@ -486,6 +562,10 @@ def render_pdf_to_pngs(
         for idx in indices:
             page = doc[idx]
             try:
+                pw, ph = page.get_size()
+                scale = _compute_pdf_scale(
+                    pw, ph, dpi, min_width=min_width, max_width=max_width, max_dpi=max_dpi, max_pixels=max_pixels
+                )
                 pil_img = page.render(scale=scale).to_pil()
                 out_path = out_dir / f"{pdf_path.stem}-{idx + 1}.png"
                 pil_img.save(out_path, format="PNG")
@@ -497,22 +577,48 @@ def render_pdf_to_pngs(
     return rendered
 
 
-def collect_documents(inputs: list[Path], work_dir: Path, dpi: int) -> list[dict]:
-    """Expand zips, directories, PDFs, and images into document descriptors."""
+def _expand_input_files(inputs: list[Path], work_dir: Path, max_zip_depth: int = 1) -> list[Path]:
+    """Collect files from directories, regular files, and nested zip archives up to max_zip_depth."""
     raw_files: list[Path] = []
-    for inp in inputs:
-        if inp.is_dir():
-            raw_files.extend(sorted(p for p in inp.rglob("*") if p.is_file()))
-        elif inp.suffix.lower() == ".zip":
-            unzip_dir = work_dir / f"unzip_{inp.stem}"
+    zip_counter = 0
+
+    def is_junk(path: Path) -> bool:
+        return "__MACOSX" in path.parts or path.name.startswith("._")
+
+    def walk_path(target: Path, zip_depth: int) -> None:
+        nonlocal zip_counter
+        if is_junk(target):
+            return
+        if target.is_dir():
+            for child in sorted(target.rglob("*")):
+                if not child.is_file() or is_junk(child):
+                    continue
+                if child.suffix.lower() == ".zip":
+                    walk_path(child, zip_depth)
+                else:
+                    raw_files.append(child)
+        elif target.suffix.lower() == ".zip":
+            if zip_depth > max_zip_depth:
+                return
+            zip_counter += 1
+            unzip_dir = work_dir / f"unzip_{zip_counter}_{target.stem}"
             unzip_dir.mkdir(parents=True, exist_ok=True)
-            with zipfile.ZipFile(inp) as zf:
+            with zipfile.ZipFile(target) as zf:
                 zf.extractall(unzip_dir)
-            raw_files.extend(sorted(p for p in unzip_dir.rglob("*") if p.is_file()))
-        elif inp.is_file():
-            raw_files.append(inp)
+            walk_path(unzip_dir, zip_depth + 1)
+        elif target.is_file():
+            raw_files.append(target)
         else:
-            raise SystemExit(f"Girdi bulunamadı: {inp}")
+            raise SystemExit(f"Girdi bulunamadı: {target}")
+
+    for inp in inputs:
+        walk_path(inp, 0)
+    return raw_files
+
+
+def collect_documents(inputs: list[Path], work_dir: Path, dpi: int) -> list[dict]:
+    """Expand nested folders, 1-level nested zips, PDFs, and images into document descriptors."""
+    raw_files = _expand_input_files(inputs, work_dir, max_zip_depth=1)
 
     rendered_dir = work_dir / f"rendered_{dpi}"
     docs: list[dict] = []
@@ -520,7 +626,7 @@ def collect_documents(inputs: list[Path], work_dir: Path, dpi: int) -> list[dict
         ext = f.suffix.lower()
         if ext == ".pdf":
             sub_dir = rendered_dir / f"doc_{idx}"
-            pages = render_pdf_to_pngs(f, sub_dir, dpi=dpi)
+            pages = render_pdf_to_pngs(f, sub_dir, dpi=dpi, min_width=1100, max_dpi=220)
             for pg_idx, pg in enumerate(pages):
                 label = f.name if len(pages) == 1 else f"{f.name}#{pg_idx + 1}"
                 docs.append({"label": label, "source_file": f, "page_index": pg_idx, "img_r1": pg})
@@ -533,31 +639,37 @@ def collect_documents(inputs: list[Path], work_dir: Path, dpi: int) -> list[dict
 
 
 def render_hires_for_doc(doc: dict, work_dir: Path, dpi: int = 300) -> Path:
-    """Render a single PDF page at high DPI for Round 2 Vision, or return image directly."""
+    """Render a single PDF page at capped high resolution for Round 2 Vision, or return image directly."""
     src: Path = doc["source_file"]
     if src.suffix.lower() != ".pdf":
         return src
     hires_dir = work_dir / f"hires_{dpi}_{doc.get('page_index', 0)}"
-    pages = render_pdf_to_pngs(src, hires_dir, dpi=dpi, page_index=doc.get("page_index", 0))
+    pages = render_pdf_to_pngs(src, hires_dir, dpi=dpi, page_index=doc.get("page_index", 0), max_width=1600)
     return pages[0]
 
 
-def crop_summary_b64(img_path: Path, y_range: list[float] | None = None, max_w: int = 1200) -> str:
-    """Crop bottom KDV summary + Genel Toplam region and enhance contrast for faded thermal print."""
+def crop_summary_b64(
+    img_path: Path,
+    y_range: list[float] | None = None,
+    max_w: int = 1200,
+    enhance: bool = False,
+) -> str:
+    """Crop KDV summary / item region and optionally enhance contrast for faded thermal print."""
     with Image.open(img_path) as im:
         im = im.convert("RGB")
         w, h = im.size
-        if h > w * 2.0 and y_range and len(y_range) == 2:
+        if h > w * 1.8 and y_range and len(y_range) == 2:
             y0 = max(0, int(h * y_range[0]))
             y1 = min(h, int(h * y_range[1]))
             if y1 - y0 >= int(h * 0.12):
                 im = im.crop((0, y0, w, y1))
-        im = ImageEnhance.Contrast(ImageOps.autocontrast(im, cutoff=1)).enhance(1.4)
+        if enhance:
+            im = ImageEnhance.Contrast(ImageOps.autocontrast(im, cutoff=1)).enhance(1.25)
         cw, ch = im.size
         if cw > max_w:
             im = im.resize((max_w, int(ch * max_w / cw)), Image.Resampling.LANCZOS)
         buf = io.BytesIO()
-        im.save(buf, format="JPEG", quality=93)
+        im.save(buf, format="JPEG", quality=92)
         return base64.b64encode(buf.getvalue()).decode("ascii")
 
 
@@ -580,12 +692,13 @@ def call_ollama(
     msg: dict = {"role": "user", "content": prompt}
     if image_b64 is not None:
         msg["images"] = [image_b64]
+    num_ctx = 8192 if (think or len(prompt) > 2200) else 4096
     payload: dict = {
         "model": model,
         "messages": [msg],
         "stream": False,
         "think": think,
-        "options": {"temperature": 0, "num_ctx": 8192 if think else 4096},
+        "options": {"temperature": 0, "num_ctx": num_ctx},
     }
     if not think:
         payload["format"] = schema
@@ -645,10 +758,117 @@ def validate_slip(it: dict, valid_rates: set[int]) -> list[str]:
     return issues
 
 
+def _parse_tr_amount(raw: str) -> Decimal | None:
+    """Parse a Turkish or dot-decimal receipt amount token such as '*1.365,00' or '*3860.00'."""
+    s = raw.strip().lstrip("*₺t€£")
+    if "," in s:
+        s = s.replace(".", "").replace(",", ".")
+    if not re.fullmatch(r"\d+\.\d{2}", s):
+        return None
+    return Decimal(s)
+
+
+def _extract_pos_line_items(ocr_text: str, valid_rates: set[int]) -> list[tuple[int, Decimal]]:
+    """Extract (rate, gross_amount) pairs from POS item lines containing a KDV rate token."""
+    items: list[tuple[int, Decimal]] = []
+    for raw_line in ocr_text.splitlines():
+        parts = [re.sub(r"\[\?\d+\.\d+\]", "", p).strip() for p in raw_line.split("|")]
+        parts = [p for p in parts if p]
+        if len(parts) < 2:
+            continue
+        amt = _parse_tr_amount(parts[-1])
+        rate_tok = parts[-2].lower().lstrip("%").strip() if amt is not None else ""
+        if amt is None:
+            m = re.match(r"^([%82x]?\d+)\s+(\*?[\d.,]+)$", parts[-1].lower())
+            if not m:
+                continue
+            rate_tok = m.group(1).lstrip("%").strip()
+            amt = _parse_tr_amount(m.group(2))
+        if amt is None or amt <= 0:
+            continue
+        rate = OCR_RATE_MAP.get(rate_tok)
+        if rate is not None and rate in valid_rates:
+            items.append((rate, amt))
+    return items
+
+
+def _group_breakdown_by_rate(pairs: list[tuple[int, Decimal]], kdv_total: Decimal) -> list[dict]:
+    """Aggregate (rate, gross) pairs into kdv_breakdown entries with exact KDV sum reconciliation."""
+    grouped: dict[int, Decimal] = defaultdict(lambda: Decimal("0.00"))
+    for rate, bg in pairs:
+        grouped[rate] += bg
+
+    out: list[dict] = []
+    running_kdv = Decimal("0.00")
+    sorted_rates = sorted(grouped)
+    for idx, r_int in enumerate(sorted_rates):
+        bg = grouped[r_int]
+        if idx == len(sorted_rates) - 1:
+            bk = kdv_total - running_kdv
+        else:
+            bk = (bg * Decimal(r_int) / Decimal(100 + r_int)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        running_kdv += bk
+        out.append({"rate": r_int, "kdv": float(bk), "gross": float(bg)})
+    return out
+
+
+def reconcile_slip(data: dict, ocr_text: str, valid_rates: set[int]) -> None:
+    """Deterministically repair rate/KDV math mismatches when gross_total and kdv_total are verified."""
+    gross = dec(data.get("gross_total") or 0)
+    kdv = dec(data.get("kdv_total") or 0)
+    knv = dec(data.get("konaklama_vergisi") or 0)
+    if gross <= 0 or kdv <= 0 or kdv >= gross or not validate_slip(data, valid_rates):
+        return
+
+    target_gross = gross - knv
+    bd = data.get("kdv_breakdown") or []
+
+    # 1) Multi-rate LLM breakdown: trust extracted (rate, gross) groups and recompute KDV accurately
+    if len(bd) >= 2 and all(int(b.get("rate", -1)) in valid_rates for b in bd):
+        pairs = [(int(b["rate"]), dec(b.get("gross") or 0)) for b in bd]
+        bd_gross = sum((bg for _, bg in pairs), Decimal("0.00"))
+        if abs(bd_gross - target_gross) <= max(Decimal("1.00"), target_gross * Decimal("0.01")):
+            calc_kdv = sum(
+                (bg * Decimal(r) / Decimal(100 + r)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+                for r, bg in pairs
+            )
+            if abs(calc_kdv - kdv) <= max(Decimal("0.15"), Decimal("0.02") * len(pairs)):
+                data["kdv_breakdown"] = _group_breakdown_by_rate(pairs, kdv)
+                return
+
+    # 2) POS line-item extraction: accept only if both gross sum and implied KDV sum match exactly
+    if ocr_text:
+        pos_pairs = _extract_pos_line_items(ocr_text, valid_rates)
+        if pos_pairs:
+            pos_gross = sum((bg for _, bg in pos_pairs), Decimal("0.00"))
+            if abs(pos_gross - target_gross) <= Decimal("0.10"):
+                calc_kdv = sum(
+                    (bg * Decimal(r) / Decimal(100 + r)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+                    for r, bg in pos_pairs
+                )
+                if abs(calc_kdv - kdv) <= max(Decimal("0.15"), Decimal("0.02") * len(pos_pairs)):
+                    data["kdv_breakdown"] = _group_breakdown_by_rate(pos_pairs, kdv)
+                    return
+
+    # 3) Single-rate unique match from (gross - knv, kdv)
+    tol = max(Decimal("0.15"), gross * Decimal("0.001"))
+    matches = []
+    for r_int in sorted(valid_rates):
+        exp = (target_gross * Decimal(r_int) / Decimal(100 + r_int)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        if abs(exp - kdv) <= tol:
+            matches.append(r_int)
+    if len(matches) == 1:
+        data["kdv_breakdown"] = [{"rate": matches[0], "kdv": float(kdv), "gross": float(target_gross)}]
+
+
 def finalize_slip(data: dict, ocr_text: str, valid_rates: set[int]) -> list[str]:
-    """Apply deterministic e-Arşiv detection and return validation issues."""
-    if ocr_text and detect_e_arsiv_text(ocr_text):
-        data["is_e_arsiv"] = True
+    """Apply deterministic e-Arşiv/ÖKC detection, math reconciliation, and return validation issues."""
+    if ocr_text:
+        if detect_e_arsiv_text(ocr_text):
+            data["is_e_arsiv"] = True
+        elif detect_okc_text(ocr_text):
+            data["is_e_arsiv"] = False
+    reconcile_slip(data, ocr_text, valid_rates)
     return validate_slip(data, valid_rates)
 
 
@@ -839,6 +1059,56 @@ def format_slip_summary(tag_prefix: str, idx: int, total: int, dt: float, data: 
     )
 
 
+class ProgressBar:
+    """Zero-dependency tqdm-style progress bar with elapsed, ETA, and clean log printing."""
+
+    def __init__(self, total: int, desc: str, unit: str = "belge") -> None:
+        self.total = max(total, 1)
+        self.desc = desc
+        self.unit = unit
+        self.done = 0
+        self.t0 = time.monotonic()
+        self.is_tty = sys.stderr.isatty()
+        self._last_len = 0
+
+    def _fmt_sec(self, sec: float) -> str:
+        s = max(0, int(round(sec)))
+        m, s = divmod(s, 60)
+        return f"{m:02d}:{s:02d}"
+
+    def _bar_str(self) -> str:
+        elapsed = time.monotonic() - self.t0
+        pct = int(100 * self.done / self.total)
+        width = 20
+        filled = int(width * self.done / self.total)
+        bar = "█" * filled + "░" * (width - filled)
+        rate = self.done / elapsed if elapsed > 0.05 and self.done > 0 else 0.0
+        eta = self._fmt_sec((self.total - self.done) / rate) if rate > 0 else "--:--"
+        spd = f"{1 / rate:.1f}s/{self.unit}" if rate > 0 else f"--s/{self.unit}"
+        return f"{self.desc}: {pct:3d}%|{bar}| {self.done}/{self.total} [{self._fmt_sec(elapsed)}<{eta}, {spd}]"
+
+    def log(self, msg: str) -> None:
+        """Advance by 1 item and print status cleanly above the live progress bar."""
+        self.done = min(self.done + 1, self.total)
+        if self.is_tty:
+            sys.stderr.write("\r" + " " * self._last_len + "\r")
+            sys.stderr.flush()
+            print(msg, flush=True)
+            if self.done < self.total:
+                line = self._bar_str()
+                self._last_len = len(line)
+                sys.stderr.write(line)
+                sys.stderr.flush()
+            else:
+                self._last_len = 0
+        else:
+            elapsed = time.monotonic() - self.t0
+            pct = int(100 * self.done / self.total)
+            rate = self.done / elapsed if elapsed > 0.05 and self.done > 0 else 0.0
+            eta = self._fmt_sec((self.total - self.done) / rate) if rate > 0 else "--:--"
+            print(f"{msg}  ({pct}% | kalan ~{eta})", flush=True)
+
+
 def run_round1_ocr_stage(
     docs: list[dict],
     script_path: Path,
@@ -854,32 +1124,33 @@ def run_round1_ocr_stage(
 
     passed: list[dict] = []
     skipped: list[tuple[dict, str]] = []
+    pbar = ProgressBar(len(docs), "Tur 1 OCR")
     try:
         for idx, doc in enumerate(docs, 1):
             res = pool.ocr_image(doc["img_r1"], timeout_sec=ocr_timeout)
             if res is None:
                 reason = f"OCR zaman aşımı (>{ocr_timeout:.1f}s) — aşırı yoğun/kirli tarama"
                 skipped.append((doc, reason))
-                print(f"[OCR {idx}/{len(docs)}] ATLANDI: {doc['label']} -> {reason}", flush=True)
+                pbar.log(f"[OCR {idx}/{len(docs)}] ATLANDI: {doc['label']} -> {reason}")
                 continue
 
             m = res["metrics"]
             doc["ocr_text"] = res["text"]
-            doc["summary_y_range"] = m.get("summary_y_range", [0.45, 0.88])
+            doc["ocr_metrics"] = m
+            doc["summary_y_range"] = m.get("summary_y_range", [0.40, 0.90])
             if m["boxes"] == 0 or m["avg_conf"] < min_avg_conf or m["low_conf_ratio"] > max_low_conf_ratio:
                 reason = (
                     f"Düşük görüntü kalitesi (ort.güven={m['avg_conf']:.2f}, "
                     f"zayıf_kutu={m['low_conf_ratio'] * 100:.0f}%)"
                 )
                 skipped.append((doc, reason))
-                print(f"[OCR {idx}/{len(docs)}] ATLANDI ({res['sec']}s): {doc['label']} -> {reason}", flush=True)
+                pbar.log(f"[OCR {idx}/{len(docs)}] ATLANDI ({res['sec']}s): {doc['label']} -> {reason}")
                 continue
 
             passed.append(doc)
-            print(
+            pbar.log(
                 f"[OCR {idx}/{len(docs)}] OK ({res['sec']}s) | {doc['label']} | "
-                f"güven={m['avg_conf']:.2f}, zayıf={m['low_conf_ratio'] * 100:.0f}%",
-                flush=True,
+                f"güven={m['avg_conf']:.2f}, zayıf={m['low_conf_ratio'] * 100:.0f}%"
             )
     finally:
         pool.close()
@@ -899,35 +1170,48 @@ def run_round1_llm_stage(
     if ocr_docs:
         print(f"\n[TUR 1 LLM: {args.r1_model} (GPU)] {len(ocr_docs)} temiz belge işleniyor...", flush=True)
 
+    allow_retry = getattr(args, "r1_retry", False) or args.round2 == "skip"
+    pbar = ProgressBar(len(ocr_docs), "Tur 1 LLM")
     for idx, doc in enumerate(ocr_docs, 1):
         ocr_text = doc["ocr_text"]
         t0 = time.perf_counter()
+        data: dict = {}
+        issues: list[str]
         try:
             data = call_ollama(
                 args.r1_model, ocr_prompt + ocr_text, False, args.ollama_url, args.r1_llm_timeout, schema
             )
             issues = finalize_slip(data, ocr_text, valid_rates)
-            if issues:
+        except Exception as exc:
+            issues = [f"llm_hata:{type(exc).__name__}"]
+
+        if issues and data and allow_retry:
+            with contextlib.suppress(Exception):
                 retry = call_ollama(
-                    args.r1_model, ocr_prompt + ocr_text, True, args.ollama_url, args.r1_llm_timeout, schema
+                    args.r1_model,
+                    ocr_prompt + ocr_text,
+                    True,
+                    args.ollama_url,
+                    max(args.r1_llm_timeout, 35.0),
+                    schema,
                 )
                 retry_issues = finalize_slip(retry, ocr_text, valid_rates)
                 if len(retry_issues) <= len(issues):
                     data, issues = retry, retry_issues
-        except Exception as exc:
-            data, issues = {}, [f"llm_hata:{type(exc).__name__}"]
 
         if issues:
             reason = f"KDV/Matematik doğrulama hatası ({', '.join(issues)})"
             skipped.append((doc, reason))
-            print(f"[LLM {idx}/{len(ocr_docs)}] TUR-2'YE AKTARILDI: {doc['label']} -> {reason}", flush=True)
+            pbar.log(f"[LLM {idx}/{len(ocr_docs)}] TUR-2'YE AKTARILDI: {doc['label']} -> {reason}")
             continue
 
         data["_file"] = doc["label"]
         data["_round"] = 1
         data["_issues"] = []
+        if hint := build_item_hint(ocr_text):
+            data["_items_hint"] = hint
         items.append(data)
-        print(format_slip_summary("LLM", idx, len(ocr_docs), time.perf_counter() - t0, data), flush=True)
+        pbar.log(format_slip_summary("LLM", idx, len(ocr_docs), time.perf_counter() - t0, data))
 
     return items, skipped
 
@@ -968,12 +1252,17 @@ def run_round2_vision_stage(
 
     recovered: list[dict] = []
     manual_docs: list[dict] = []
+    pbar = ProgressBar(len(skipped_docs), "Tur 2 Vision")
     for idx, (doc, _prev_reason) in enumerate(skipped_docs, 1):
         hires_img = render_hires_for_doc(doc, work_dir, dpi=300)
-        b64 = crop_summary_b64(hires_img, y_range=doc.get("summary_y_range", [0.45, 0.88]), max_w=1200)
-        header_lines = "\n".join(doc.get("ocr_text", "").splitlines()[:35])
+        ocr_m = doc.get("ocr_metrics") or {}
+        enhance = ocr_m.get("avg_conf", 1.0) < 0.94 or ocr_m.get("low_conf_ratio", 0.0) > 0.08
+        b64 = crop_summary_b64(
+            hires_img, y_range=doc.get("summary_y_range", [0.40, 0.90]), max_w=1200, enhance=enhance
+        )
+        header_lines = "\n".join(doc.get("ocr_text", "").splitlines()[:12])
         prompt = vision_bottom_prompt + (
-            f"\n\nTUR 1 ÜST BİLGİ / ÜRÜN İPUÇLARI:\n{header_lines}" if header_lines else ""
+            f"\n\nTUR 1 ÜST BİLGİ / FİŞ BAŞLIĞI:\n{header_lines}" if header_lines else ""
         )
 
         t0 = time.perf_counter()
@@ -983,17 +1272,15 @@ def run_round2_vision_stage(
         except requests.exceptions.Timeout:
             msg = f"Tur 2 zaman aşımı (>{args.r2_timeout:.0f}s) — manuel işlenmeli"
             manual_docs.append({"file": doc["label"], "reason": msg})
-            print(
-                f"[TUR2 {idx}/{len(skipped_docs)}] ATLANDI (>{args.r2_timeout:.0f}s): {doc['label']} -> MANUEL İŞLEM",
-                flush=True,
+            pbar.log(
+                f"[TUR2 {idx}/{len(skipped_docs)}] ATLANDI (>{args.r2_timeout:.0f}s): {doc['label']} -> MANUEL İŞLEM"
             )
             continue
         except Exception as exc:
             msg = f"Tur 2 hata ({type(exc).__name__}) — manuel işlenmeli"
             manual_docs.append({"file": doc["label"], "reason": msg})
-            print(
-                f"[TUR2 {idx}/{len(skipped_docs)}] HATA ({type(exc).__name__}): {doc['label']} -> MANUEL İŞLEM",
-                flush=True,
+            pbar.log(
+                f"[TUR2 {idx}/{len(skipped_docs)}] HATA ({type(exc).__name__}): {doc['label']} -> MANUEL İŞLEM"
             )
             continue
 
@@ -1001,21 +1288,42 @@ def run_round2_vision_stage(
         data["_file"] = doc["label"]
         data["_round"] = 2
         data["_issues"] = issues
+        if hint := build_item_hint(doc.get("ocr_text", "")):
+            data["_items_hint"] = hint
 
         if issues and not args.include_flagged:
             reason = f"Tur 2 KDV/tutar doğrulanamadı ({', '.join(issues)})"
             manual_docs.append({"file": doc["label"], "reason": reason, "partial": data})
-            print(
+            pbar.log(
                 f"[TUR2 {idx}/{len(skipped_docs)}] MANUEL İŞLEME AYRILDI ({dt:.1f}s): "
-                f"{doc['label']} -> {', '.join(issues)}",
-                flush=True,
+                f"{doc['label']} -> {', '.join(issues)}"
             )
             continue
 
         recovered.append(data)
-        print(format_slip_summary("TUR2", idx, len(skipped_docs), dt, data), flush=True)
+        pbar.log(format_slip_summary("TUR2", idx, len(skipped_docs), dt, data))
 
     return recovered, manual_docs
+
+
+def deduplicate_items(items: list[dict]) -> tuple[list[dict], list[dict]]:
+    """Keep first slip for each (fis_no, date, gross_total) key and return (unique, dropped_manual)."""
+    seen: dict[tuple[str, str, str], str] = {}
+    unique: list[dict] = []
+    dropped: list[dict] = []
+    for it in items:
+        key = (
+            str(it.get("fis_no", "")).strip(),
+            str(it.get("date", "")).strip(),
+            str(dec(it["gross_total"])),
+        )
+        fname = it.get("_file", "?")
+        if key in seen:
+            dropped.append({"file": fname, "reason": f"Mükerrer fiş çıkarıldı ({seen[key]} ile aynı)", "partial": it})
+        else:
+            seen[key] = fname
+            unique.append(it)
+    return unique, dropped
 
 
 def export_outputs(items: list[dict], manual_docs: list[dict], cfg: dict, args: argparse.Namespace) -> None:
@@ -1028,18 +1336,45 @@ def export_outputs(items: list[dict], manual_docs: list[dict], cfg: dict, args: 
     if not items:
         raise SystemExit("Excel'e yazılacak doğrulanmış belge bulunamadı.")
 
+    out = Path(args.output).expanduser().resolve()
+    json_out = Path(args.save_json).expanduser().resolve() if args.save_json else out.with_suffix(".json")
+    payload_out = {"items": items, "manual_required": manual_docs} if manual_docs else items
+    json_out.write_text(json.dumps(payload_out, ensure_ascii=False, indent=2), encoding="utf-8")
+
     dups = check_duplicates(items)
     if dups:
         print("\nUYARI - Olası mükerrer fişler:")
         for a, b in dups:
             print(f"  * {a} <-> {b}")
-        if not args.allow_duplicates:
-            raise SystemExit("Mükerrer şüphesi nedeniyle durduruldu. Devam etmek için --allow-duplicates kullanın.")
-
-    out = Path(args.output).expanduser().resolve()
-    json_out = Path(args.save_json).expanduser().resolve() if args.save_json else out.with_suffix(".json")
-    payload_out = {"items": items, "manual_required": manual_docs} if manual_docs else items
-    json_out.write_text(json.dumps(payload_out, ensure_ascii=False, indent=2), encoding="utf-8")
+        dedupe = getattr(args, "dedupe", False)
+        if not dedupe and not args.allow_duplicates:
+            if sys.stdin.isatty():
+                ans = (
+                    input("\nMükerrerler çıkarılıp devam edilsin mi? [c=çıkar / d=tümünü dahil et / I=iptal]: ")
+                    .strip()
+                    .lower()
+                )
+                if ans in {"c", "ç", "cikar", "çıkar"}:
+                    dedupe = True
+                elif ans in {"d", "dahil", "e", "evet"}:
+                    args.allow_duplicates = True
+                else:
+                    raise SystemExit(
+                        f"Mükerrer şüphesi nedeniyle durduruldu. JSON kaydedildi: {json_out}\n"
+                        f"Devam: fis2luca --from-json {json_out} --dedupe (veya --allow-duplicates)"
+                    )
+            else:
+                raise SystemExit(
+                    f"Mükerrer şüphesi nedeniyle durduruldu. JSON kaydedildi: {json_out}\n"
+                    f"Devam: fis2luca --from-json {json_out} --dedupe (veya --allow-duplicates)"
+                )
+        if dedupe:
+            unique_items, dropped = deduplicate_items(items)
+            items[:] = unique_items
+            manual_docs.extend(dropped)
+            print(f"Mükerrer temizlendi: {len(dropped)} yinelenen fiş çıkarıldı, {len(items)} benzersiz fiş kaldı.")
+            payload_out = {"items": items, "manual_required": manual_docs} if manual_docs else items
+            json_out.write_text(json.dumps(payload_out, ensure_ascii=False, indent=2), encoding="utf-8")
 
     fis_no, fis_date = resolve_period_dates(items, args.fis_no, args.date)
     df = build_df(build_luca_rows(items, cfg), fis_no, fis_date, cfg)
@@ -1053,6 +1388,253 @@ def export_outputs(items: list[dict], manual_docs: list[dict], cfg: dict, args: 
         f"Firma={cfg['firma_adi']}  Fiş No={fis_no}  Tarih={fis_date}  Dahil={len(items)}  "
         f"Manuel={len(manual_docs)}  Borç={borc:,.2f}  Alacak={alacak:,.2f}  Denge=EVET"
     )
+
+
+def build_item_hint(ocr_text: str) -> str:
+    """Build a short line-item snippet from OCR text for end-of-batch advisory review."""
+    lines = [ln.strip() for ln in ocr_text.splitlines() if re.search(r"%\s*\d|\*\d|toplam|kdv", ln, re.I)]
+    return " ; ".join(lines[:6])[:180]
+
+
+def advise_unusual_expenses(
+    items: list[dict],
+    hints_by_file: dict[str, str],
+    cfg: dict,
+    args: argparse.Namespace,
+) -> list[dict]:
+    """Ask the local GPU LLM to flag unusual or ambiguous receipts and suggest alternatives."""
+    if not items:
+        return []
+    cats = cfg["kategoriler"]
+    cats_desc = "\n".join(
+        f"- {k} ({v['hesap']}): {v['aciklama']} [{v.get('ipucu', '')}]" for k, v in cats.items()
+    )
+    rows_summary = []
+    for idx, it in enumerate(items, 1):
+        fname = it.get("_file", f"#{idx}")
+        hint = hints_by_file.get(fname) or it.get("_items_hint", "")
+        rates = sorted({int(b["rate"]) for b in it.get("kdv_breakdown", [])})
+        rows_summary.append(
+            f"[{idx}] {fname} | {str(it.get('merchant', ''))[:32]} | {it.get('date', '')} | "
+            f"Brut={it.get('gross_total')} KDV={it.get('kdv_total')} ({rates}) | "
+            f"Atanan={it.get('category')} | Satirlar: {hint}"
+        )
+
+    adv_schema = {
+        "type": "object",
+        "properties": {
+            "notes": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "index": {"type": "integer"},
+                        "booked_as": {"type": "string"},
+                        "reason": {"type": "string"},
+                        "consider": {"type": "array", "items": {"type": "string"}},
+                    },
+                    "required": ["index", "booked_as", "reason", "consider"],
+                },
+            }
+        },
+        "required": ["notes"],
+    }
+    prompt = (
+        "Aşağıda aynı masraf beyanı paketindeki tüm fişlerin özeti var. Çoğu fiş standart yemek/kafe gideridir.\n"
+        "Görevin: SADECE olağandışı, belirsiz, şüpheli veya farklı hesap/kategori düşündüren fişleri işaretlemek "
+        "(örn. gıda dışı kalemler, oyuncak/hediye/hırdavat/anahtar, akaryakıt istasyonundan %20 KDV'li ürünler, "
+        "işletme adı ile içeriği uyumsuz görünenler). En fazla 6 fiş seç.\n"
+        "Not: OCR metnindeki '€', 't' veya '6' simgeleri TL (₺) işareti olabilir; para birimi sorunu sanma.\n"
+        "Her işaretlenen fiş için:\n"
+        "- index: fiş sıra numarası [1..N]\n"
+        "- booked_as: şu an atanan kategori anahtarı\n"
+        "- reason: neden dikkat çektiği (kısa Türkçe açıklama, ürün/tutar belirterek)\n"
+        "- consider: değerlendirilebilecek alternatif kategori/hesaplar "
+        "(örn. mevcut kategori adları veya KKEG/özel gider)\n\n"
+        f"KATEGORİLER:\n{cats_desc}\n\n"
+        "FİŞLER:\n" + "\n".join(rows_summary)
+    )
+    try:
+        res = call_ollama(args.r1_model, prompt, False, args.ollama_url, max(args.r1_llm_timeout, 30.0), adv_schema)
+        notes = res.get("notes") or []
+        return [n for n in notes if isinstance(n, dict) and 1 <= int(n.get("index", 0)) <= len(items)]
+    except Exception as exc:
+        print(f"\nUYARI: AI kategori danışma adımı atlandı ({type(exc).__name__}).", flush=True)
+        return []
+
+
+def print_advisory_notes(notes: list[dict], items: list[dict], cfg: dict) -> None:
+    """Display AI advisory notes on unusual or ambiguous expenses."""
+    if not notes:
+        print("\n=== AI KATEGORİ DANIŞMA: Olağandışı kalem tespit edilmedi. ===", flush=True)
+        return
+    cats = cfg["kategoriler"]
+    print("\n=== AI KATEGORİ DANIŞMA / OLAĞANDIŞI KALEMLER ===", flush=True)
+    for n in notes:
+        idx = int(n["index"])
+        it = items[idx - 1]
+        cat_key = resolve_category(it, cfg)
+        cat_info = cats.get(cat_key, {})
+        alts = ", ".join(str(c) for c in (n.get("consider") or []))
+        print(
+            f"  [{idx}] {it.get('_file', '?')} | {it.get('merchant', '')[:32]} | "
+            f"{it.get('gross_total')} {cfg['para_birimi']} ({it.get('date', '')})",
+            flush=True,
+        )
+        print(f"      Atanan : {cat_key} ({cat_info.get('hesap', '?')} - {cat_info.get('aciklama', '')})", flush=True)
+        print(f"      Not    : {n.get('reason', '')}", flush=True)
+        if alts:
+            print(f"      Öneri  : {alts}", flush=True)
+
+
+def parse_structured_corrections(reply: str, items: list[dict], cfg: dict) -> list[dict] | None:
+    """Parse explicit '<idx>=<category|hesap|sil>' commands; return None for free-form text."""
+    cats = cfg["kategoriler"]
+    acct_to_cat = {v["hesap"]: k for k, v in cats.items()}
+    tokens = [t.strip() for t in re.split(r"[,;]+", reply) if t.strip()]
+    if not tokens:
+        return []
+    updates: list[dict] = []
+    for tok in tokens:
+        m = re.fullmatch(r"(\d+)\s*(?:=|:|->|\s+)\s*(\S+)", tok)
+        if not m:
+            return None
+        idx = int(m.group(1))
+        val = m.group(2).strip()
+        if not (1 <= idx <= len(items)):
+            return None
+        if val.lower() in {"sil", "cikar", "çıkar", "exclude", "remove", "manuel"}:
+            updates.append({"index": idx, "action": "exclude", "category": ""})
+        elif val in cats:
+            updates.append({"index": idx, "action": "reclassify", "category": val})
+        elif val in acct_to_cat:
+            updates.append({"index": idx, "action": "reclassify", "category": acct_to_cat[val]})
+        else:
+            return None
+    return updates
+
+
+def parse_nl_corrections(
+    reply: str,
+    items: list[dict],
+    hints_by_file: dict[str, str],
+    notes: list[dict],
+    cfg: dict,
+    args: argparse.Namespace,
+) -> list[dict]:
+    """Use local GPU LLM to translate natural-language user feedback into receipt updates."""
+    cats = cfg["kategoriler"]
+    cat_keys = list(cats.keys())
+    cats_desc = "\n".join(f"- {k} ({v['hesap']}): {v['aciklama']}" for k, v in cats.items())
+    note_by_idx = {int(n["index"]): n.get("reason", "") for n in notes if "index" in n}
+    rows_summary = "\n".join(
+        f"[{idx}] {it.get('_file', '?')} | {str(it.get('merchant', ''))[:28]} | "
+        f"Brut={it.get('gross_total')} | Atanan={it.get('category')} | "
+        f"{(hints_by_file.get(it.get('_file', '')) or it.get('_items_hint', '') or note_by_idx.get(idx, ''))[:120]}"
+        for idx, it in enumerate(items, 1)
+    )
+    corr_schema = {
+        "type": "object",
+        "properties": {
+            "updates": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "index": {"type": "integer"},
+                        "action": {"type": "string", "enum": ["reclassify", "exclude"]},
+                        "category": {"type": "string", "enum": cat_keys + [""]},
+                    },
+                    "required": ["index", "action", "category"],
+                },
+            }
+        },
+        "required": ["updates"],
+    }
+    prompt = (
+        "Kullanıcı aşağıdaki fiş listesi için düzeltme talimatı verdi. "
+        "Sadece kullanıcının değiştirmek veya listeden çıkarmak istediği fişleri JSON olarak döndür.\n"
+        f"GEÇERLİ KATEGORİLER:\n{cats_desc}\n\n"
+        f"FİŞLER:\n{rows_summary}\n\n"
+        f"KULLANICI TALİMATI:\n{reply}\n"
+    )
+    res = call_ollama(args.r1_model, prompt, False, args.ollama_url, max(args.r1_llm_timeout, 30.0), corr_schema)
+    return res.get("updates") or []
+
+
+def apply_corrections(
+    updates: list[dict],
+    items: list[dict],
+    manual_docs: list[dict],
+    cfg: dict,
+) -> tuple[list[dict], list[dict], list[str]]:
+    """Apply reclassify/exclude updates to items and return (new_items, new_manual, change_logs)."""
+    cats = cfg["kategoriler"]
+    to_exclude: set[int] = set()
+    logs: list[str] = []
+    for u in updates:
+        idx = int(u.get("index", 0))
+        if not (1 <= idx <= len(items)):
+            continue
+        it = items[idx - 1]
+        action = u.get("action")
+        if action == "exclude":
+            to_exclude.add(idx - 1)
+            manual_docs.append(
+                {"file": it.get("_file", f"#{idx}"), "reason": "Kullanıcı tarafından çıkarıldı", "partial": it}
+            )
+            logs.append(f"[{idx}] {it.get('_file', '?')} -> Excel'den çıkarıldı (manuel listeye alındı)")
+        elif action == "reclassify":
+            new_cat = u.get("category", "")
+            if new_cat in cats:
+                old_cat = it.get("category")
+                it["category"] = new_cat
+                logs.append(f"[{idx}] {it.get('_file', '?')}: {old_cat} -> {new_cat} ({cats[new_cat]['hesap']})")
+    new_items = [it for i, it in enumerate(items) if i not in to_exclude]
+    return new_items, manual_docs, logs
+
+
+def interactive_review_loop(
+    items: list[dict],
+    manual_docs: list[dict],
+    hints_by_file: dict[str, str],
+    cfg: dict,
+    args: argparse.Namespace,
+) -> tuple[list[dict], list[dict]]:
+    """Run AI advisory pass, print suggestions, and interactively apply user corrections."""
+    notes = advise_unusual_expenses(items, hints_by_file, cfg, args)
+    print_advisory_notes(notes, items, cfg)
+    if not sys.stdin.isatty():
+        return items, manual_docs
+
+    cat_help = ", ".join(f"{k}={v['hesap']}" for k, v in cfg["kategoriler"].items())
+    while items:
+        reply = input(
+            f"\nDüzeltme için yazın ({cat_help}; örn. '19=yemek_ikram', '22 sil' veya serbest metin) [Enter=tamam]: "
+        ).strip()
+        if not reply:
+            break
+        updates = parse_structured_corrections(reply, items, cfg)
+        if updates is None:
+            try:
+                updates = parse_nl_corrections(reply, items, hints_by_file, notes, cfg, args)
+            except Exception as exc:
+                print(
+                f"UYARI: Talimat anlaşılamadı ({type(exc).__name__}). 'no=kategori' biçimini deneyin.",
+                flush=True,
+            )
+                continue
+        if not updates:
+            print("Eşleşen bir değişiklik bulunamadı.", flush=True)
+            continue
+        items, manual_docs, logs = apply_corrections(updates, items, manual_docs, cfg)
+        if not logs:
+            print("Geçerli bir güncelleme uygulanmadı.", flush=True)
+            continue
+        for ln in logs:
+            print(f"  * {ln}", flush=True)
+        export_outputs(items, manual_docs, cfg, args)
+    return items, manual_docs
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
@@ -1070,14 +1652,14 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help=f"Tur 2 GPU Vision LLM (varsayılan: {ROUND2_VISION_MODEL})",
     )
     p.add_argument("--ollama-url", default=OLLAMA_CHAT_URL, help="Ollama API adresi")
-    p.add_argument("--ocr-limit", type=int, default=1100, help="Tur 1 OCR max kenar piksel (varsayılan: 1100)")
+    p.add_argument("--ocr-limit", type=int, default=1600, help="Tur 1 OCR max kenar piksel (varsayılan: 1600)")
     p.add_argument(
         "--ocr-timeout",
         type=float,
-        default=3.5,
-        help="Tur 1 GPU OCR belge zaman aşımı sn (varsayılan: 3.5)",
+        default=6.0,
+        help="Tur 1 GPU OCR belge zaman aşımı sn (varsayılan: 6.0)",
     )
-    p.add_argument("--r1-llm-timeout", type=float, default=20.0, help="Tur 1 LLM zaman aşımı sn (varsayılan: 20)")
+    p.add_argument("--r1-llm-timeout", type=float, default=30.0, help="Tur 1 LLM zaman aşımı sn (varsayılan: 30)")
     p.add_argument("--r2-timeout", type=float, default=45.0, help="Tur 2 Vision belge zaman aşımı sn (varsayılan: 45)")
     p.add_argument(
         "--max-low-conf-ratio",
@@ -1087,10 +1669,17 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     )
     p.add_argument("--min-avg-conf", type=float, default=0.93, help="Minimum ortalama OCR güveni (varsayılan: 0.93)")
     p.add_argument("--round2", choices=["ask", "auto", "skip"], default="ask", help="Atlananlar için Tur 2 davranışı")
+    p.add_argument(
+        "--r1-retry",
+        action="store_true",
+        help="Tur 1'de doğrulama hatasında think=True yeniden denemesini zorla (--round2 skip iken otomatik açık)",
+    )
     p.add_argument("--include-flagged", action="store_true", help="Tur 2'de doğrulama geçemeyenleri de Excel'e yaz")
     p.add_argument("--fis-no", help="Örn: 2026/12/0001")
     p.add_argument("--date", help="Fiş/Evrak tarihi GG.AA.YYYY")
     p.add_argument("--allow-duplicates", action="store_true", help="Mükerrer uyarısında durmadan devam et")
+    p.add_argument("--dedupe", action="store_true", help="Mükerrer fişleri otomatik çıkarıp devam et")
+    p.add_argument("--no-advise", action="store_true", help="Sonunda AI olağandışı kalem danışma/düzeltme adımını atla")
     p.add_argument("--ocr-worker", action="store_true", help=argparse.SUPPRESS)
     args = p.parse_args(argv)
     if not args.ocr_worker and not args.init_config and not args.from_json and not args.inputs:
@@ -1118,6 +1707,7 @@ def main(argv: list[str]) -> int:
     if args.from_json:
         loaded = json.loads(Path(args.from_json).expanduser().read_text(encoding="utf-8"))
         items = loaded["items"] if isinstance(loaded, dict) and "items" in loaded else loaded
+        hints_by_file: dict[str, str] = {}
     else:
         input_paths = [Path(x).expanduser().resolve() for x in args.inputs]
         with tempfile.TemporaryDirectory(prefix="fis_luca_") as tmp:
@@ -1129,6 +1719,10 @@ def main(argv: list[str]) -> int:
                 flush=True,
             )
 
+            # Ensure 100% clean VRAM before GPU PaddleOCR starts (previous Ollama sessions may still sit in VRAM)
+            unload_ollama_model(args.r1_model, args.ollama_url)
+            unload_ollama_model(args.r2_model, args.ollama_url)
+
             ocr_passed, skipped_ocr = run_round1_ocr_stage(
                 docs,
                 Path(__file__).resolve(),
@@ -1137,6 +1731,9 @@ def main(argv: list[str]) -> int:
                 args.min_avg_conf,
                 args.max_low_conf_ratio,
             )
+            hints_by_file = {
+                doc["label"]: build_item_hint(doc.get("ocr_text", "")) for doc in docs if doc.get("ocr_text")
+            }
             items, skipped_llm = run_round1_llm_stage(ocr_passed, ocr_prompt, schema, valid_rates, args)
             skipped_docs = skipped_ocr + skipped_llm
             print(
@@ -1153,10 +1750,13 @@ def main(argv: list[str]) -> int:
                         skipped_docs, work_dir, vision_bottom_prompt, schema, valid_rates, args
                     )
                     items.extend(recovered)
+                    unload_ollama_model(args.r2_model, args.ollama_url)
                 else:
                     manual_docs = [{"file": doc["label"], "reason": reason} for doc, reason in skipped_docs]
 
     export_outputs(items, manual_docs, cfg, args)
+    if not args.no_advise and items:
+        interactive_review_loop(items, manual_docs, hints_by_file, cfg, args)
     return 0
 
 
