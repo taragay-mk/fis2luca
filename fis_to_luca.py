@@ -58,10 +58,10 @@ from pathlib import Path
 
 os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")
 
-import pandas as pd  # noqa: E402
-import pypdfium2 as pdfium  # noqa: E402
-import requests  # noqa: E402
-from PIL import Image, ImageEnhance, ImageOps  # noqa: E402
+import pandas as pd
+import pypdfium2 as pdfium
+import requests
+from PIL import Image, ImageEnhance, ImageOps
 
 OLLAMA_CHAT_URL = "http://127.0.0.1:11434/api/chat"
 ROUND1_MODEL = "gemma4:e4b"
@@ -812,6 +812,14 @@ def _group_breakdown_by_rate(pairs: list[tuple[int, Decimal]], kdv_total: Decima
     return out
 
 
+def _implied_kdv_sum(pairs: list[tuple[int, Decimal]]) -> Decimal:
+    """Compute rounded Decimal KDV sum for a list of (rate, gross_amount) pairs."""
+    return sum(
+        ((bg * Decimal(r) / Decimal(100 + r)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP) for r, bg in pairs),
+        Decimal("0.00"),
+    )
+
+
 def reconcile_slip(data: dict, ocr_text: str, valid_rates: set[int]) -> None:
     """Deterministically repair rate/KDV math mismatches when gross_total and kdv_total are verified."""
     gross = dec(data.get("gross_total") or 0)
@@ -827,28 +835,22 @@ def reconcile_slip(data: dict, ocr_text: str, valid_rates: set[int]) -> None:
     if len(bd) >= 2 and all(int(b.get("rate", -1)) in valid_rates for b in bd):
         pairs = [(int(b["rate"]), dec(b.get("gross") or 0)) for b in bd]
         bd_gross = sum((bg for _, bg in pairs), Decimal("0.00"))
-        if abs(bd_gross - target_gross) <= max(Decimal("1.00"), target_gross * Decimal("0.01")):
-            calc_kdv = sum(
-                (bg * Decimal(r) / Decimal(100 + r)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-                for r, bg in pairs
-            )
-            if abs(calc_kdv - kdv) <= max(Decimal("0.15"), Decimal("0.02") * len(pairs)):
-                data["kdv_breakdown"] = _group_breakdown_by_rate(pairs, kdv)
-                return
+        if abs(bd_gross - target_gross) <= max(Decimal("1.00"), target_gross * Decimal("0.01")) and abs(
+            _implied_kdv_sum(pairs) - kdv
+        ) <= max(Decimal("0.15"), Decimal("0.02") * len(pairs)):
+            data["kdv_breakdown"] = _group_breakdown_by_rate(pairs, kdv)
+            return
 
     # 2) POS line-item extraction: accept only if both gross sum and implied KDV sum match exactly
     if ocr_text:
         pos_pairs = _extract_pos_line_items(ocr_text, valid_rates)
         if pos_pairs:
             pos_gross = sum((bg for _, bg in pos_pairs), Decimal("0.00"))
-            if abs(pos_gross - target_gross) <= Decimal("0.10"):
-                calc_kdv = sum(
-                    (bg * Decimal(r) / Decimal(100 + r)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-                    for r, bg in pos_pairs
-                )
-                if abs(calc_kdv - kdv) <= max(Decimal("0.15"), Decimal("0.02") * len(pos_pairs)):
-                    data["kdv_breakdown"] = _group_breakdown_by_rate(pos_pairs, kdv)
-                    return
+            if abs(pos_gross - target_gross) <= Decimal("0.10") and abs(_implied_kdv_sum(pos_pairs) - kdv) <= max(
+                Decimal("0.15"), Decimal("0.02") * len(pos_pairs)
+            ):
+                data["kdv_breakdown"] = _group_breakdown_by_rate(pos_pairs, kdv)
+                return
 
     # 3) Single-rate unique match from (gross - knv, kdv)
     tol = max(Decimal("0.15"), gross * Decimal("0.001"))
@@ -1205,11 +1207,7 @@ def run_round1_llm_stage(
             pbar.log(f"[LLM {idx}/{len(ocr_docs)}] TUR-2'YE AKTARILDI: {doc['label']} -> {reason}")
             continue
 
-        data["_file"] = doc["label"]
-        data["_round"] = 1
-        data["_issues"] = []
-        if hint := build_item_hint(ocr_text):
-            data["_items_hint"] = hint
+        _tag_slip_metadata(data, doc["label"], 1, [], ocr_text)
         items.append(data)
         pbar.log(format_slip_summary("LLM", idx, len(ocr_docs), time.perf_counter() - t0, data))
 
@@ -1285,11 +1283,7 @@ def run_round2_vision_stage(
             continue
 
         dt = time.perf_counter() - t0
-        data["_file"] = doc["label"]
-        data["_round"] = 2
-        data["_issues"] = issues
-        if hint := build_item_hint(doc.get("ocr_text", "")):
-            data["_items_hint"] = hint
+        _tag_slip_metadata(data, doc["label"], 2, issues, doc.get("ocr_text", ""))
 
         if issues and not args.include_flagged:
             reason = f"Tur 2 KDV/tutar doğrulanamadı ({', '.join(issues)})"
@@ -1326,6 +1320,20 @@ def deduplicate_items(items: list[dict]) -> tuple[list[dict], list[dict]]:
     return unique, dropped
 
 
+def _write_sidecar_json(json_out: Path, items: list[dict], manual_docs: list[dict]) -> None:
+    payload_out = {"items": items, "manual_required": manual_docs} if manual_docs else items
+    json_out.write_text(json.dumps(payload_out, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _tag_slip_metadata(data: dict, label: str, round_num: int, issues: list[str], ocr_text: str) -> None:
+    """Attach source filename, round, validation status, and compact item hint to an extracted slip."""
+    data["_file"] = label
+    data["_round"] = round_num
+    data["_issues"] = issues
+    if hint := build_item_hint(ocr_text):
+        data["_items_hint"] = hint
+
+
 def export_outputs(items: list[dict], manual_docs: list[dict], cfg: dict, args: argparse.Namespace) -> None:
     """Validate duplicates, save sidecar JSON, build balanced DataFrame, and write Luca .xlsx."""
     if manual_docs:
@@ -1338,8 +1346,6 @@ def export_outputs(items: list[dict], manual_docs: list[dict], cfg: dict, args: 
 
     out = Path(args.output).expanduser().resolve()
     json_out = Path(args.save_json).expanduser().resolve() if args.save_json else out.with_suffix(".json")
-    payload_out = {"items": items, "manual_required": manual_docs} if manual_docs else items
-    json_out.write_text(json.dumps(payload_out, ensure_ascii=False, indent=2), encoding="utf-8")
 
     dups = check_duplicates(items)
     if dups:
@@ -1348,22 +1354,19 @@ def export_outputs(items: list[dict], manual_docs: list[dict], cfg: dict, args: 
             print(f"  * {a} <-> {b}")
         dedupe = getattr(args, "dedupe", False)
         if not dedupe and not args.allow_duplicates:
-            if sys.stdin.isatty():
-                ans = (
-                    input("\nMükerrerler çıkarılıp devam edilsin mi? [c=çıkar / d=tümünü dahil et / I=iptal]: ")
-                    .strip()
-                    .lower()
-                )
-                if ans in {"c", "ç", "cikar", "çıkar"}:
-                    dedupe = True
-                elif ans in {"d", "dahil", "e", "evet"}:
-                    args.allow_duplicates = True
-                else:
-                    raise SystemExit(
-                        f"Mükerrer şüphesi nedeniyle durduruldu. JSON kaydedildi: {json_out}\n"
-                        f"Devam: fis2luca --from-json {json_out} --dedupe (veya --allow-duplicates)"
-                    )
+            choice = (
+                input("\nMükerrerler çıkarılıp devam edilsin mi? [c=çıkar / d=tümünü dahil et / I=iptal]: ")
+                .strip()
+                .lower()
+                if sys.stdin.isatty()
+                else ""
+            )
+            if choice in {"c", "ç", "cikar", "çıkar"}:
+                dedupe = True
+            elif choice in {"d", "dahil", "e", "evet"}:
+                args.allow_duplicates = True
             else:
+                _write_sidecar_json(json_out, items, manual_docs)
                 raise SystemExit(
                     f"Mükerrer şüphesi nedeniyle durduruldu. JSON kaydedildi: {json_out}\n"
                     f"Devam: fis2luca --from-json {json_out} --dedupe (veya --allow-duplicates)"
@@ -1373,9 +1376,8 @@ def export_outputs(items: list[dict], manual_docs: list[dict], cfg: dict, args: 
             items[:] = unique_items
             manual_docs.extend(dropped)
             print(f"Mükerrer temizlendi: {len(dropped)} yinelenen fiş çıkarıldı, {len(items)} benzersiz fiş kaldı.")
-            payload_out = {"items": items, "manual_required": manual_docs} if manual_docs else items
-            json_out.write_text(json.dumps(payload_out, ensure_ascii=False, indent=2), encoding="utf-8")
 
+    _write_sidecar_json(json_out, items, manual_docs)
     fis_no, fis_date = resolve_period_dates(items, args.fis_no, args.date)
     df = build_df(build_luca_rows(items, cfg), fis_no, fis_date, cfg)
     write_xlsx(df, out)
@@ -1396,6 +1398,35 @@ def build_item_hint(ocr_text: str) -> str:
     return " ; ".join(lines[:6])[:180]
 
 
+def _format_batch_rows(
+    items: list[dict],
+    hints_by_file: dict[str, str],
+    notes: list[dict] | None = None,
+    *,
+    include_dates: bool = True,
+) -> str:
+    """Format compact numbered receipt summaries for end-of-batch advisory and NL correction prompts."""
+    note_by_idx = {int(n["index"]): n.get("reason", "") for n in (notes or []) if "index" in n}
+    lines: list[str] = []
+    for idx, it in enumerate(items, 1):
+        fname = it.get("_file", f"#{idx}")
+        hint = (hints_by_file.get(fname) or it.get("_items_hint", "") or note_by_idx.get(idx, ""))[:140]
+        merchant = str(it.get("merchant", ""))[:30]
+        if include_dates:
+            rates = sorted({int(b["rate"]) for b in it.get("kdv_breakdown", [])})
+            lines.append(
+                f"[{idx}] {fname} | {merchant} | {it.get('date', '')} | "
+                f"Brut={it.get('gross_total')} KDV={it.get('kdv_total')} ({rates}) | "
+                f"Atanan={it.get('category')} | Satirlar: {hint}"
+            )
+        else:
+            lines.append(
+                f"[{idx}] {fname} | {merchant} | Brut={it.get('gross_total')} | "
+                f"Atanan={it.get('category')} | {hint}"
+            )
+    return "\n".join(lines)
+
+
 def advise_unusual_expenses(
     items: list[dict],
     hints_by_file: dict[str, str],
@@ -1409,16 +1440,7 @@ def advise_unusual_expenses(
     cats_desc = "\n".join(
         f"- {k} ({v['hesap']}): {v['aciklama']} [{v.get('ipucu', '')}]" for k, v in cats.items()
     )
-    rows_summary = []
-    for idx, it in enumerate(items, 1):
-        fname = it.get("_file", f"#{idx}")
-        hint = hints_by_file.get(fname) or it.get("_items_hint", "")
-        rates = sorted({int(b["rate"]) for b in it.get("kdv_breakdown", [])})
-        rows_summary.append(
-            f"[{idx}] {fname} | {str(it.get('merchant', ''))[:32]} | {it.get('date', '')} | "
-            f"Brut={it.get('gross_total')} KDV={it.get('kdv_total')} ({rates}) | "
-            f"Atanan={it.get('category')} | Satirlar: {hint}"
-        )
+    rows_summary = _format_batch_rows(items, hints_by_file, include_dates=True)
 
     adv_schema = {
         "type": "object",
@@ -1452,7 +1474,7 @@ def advise_unusual_expenses(
         "- consider: değerlendirilebilecek alternatif kategori/hesaplar "
         "(örn. mevcut kategori adları veya KKEG/özel gider)\n\n"
         f"KATEGORİLER:\n{cats_desc}\n\n"
-        "FİŞLER:\n" + "\n".join(rows_summary)
+        "FİŞLER:\n" + rows_summary
     )
     try:
         res = call_ollama(args.r1_model, prompt, False, args.ollama_url, max(args.r1_llm_timeout, 30.0), adv_schema)
@@ -1526,13 +1548,7 @@ def parse_nl_corrections(
     cats = cfg["kategoriler"]
     cat_keys = list(cats.keys())
     cats_desc = "\n".join(f"- {k} ({v['hesap']}): {v['aciklama']}" for k, v in cats.items())
-    note_by_idx = {int(n["index"]): n.get("reason", "") for n in notes if "index" in n}
-    rows_summary = "\n".join(
-        f"[{idx}] {it.get('_file', '?')} | {str(it.get('merchant', ''))[:28]} | "
-        f"Brut={it.get('gross_total')} | Atanan={it.get('category')} | "
-        f"{(hints_by_file.get(it.get('_file', '')) or it.get('_items_hint', '') or note_by_idx.get(idx, ''))[:120]}"
-        for idx, it in enumerate(items, 1)
-    )
+    rows_summary = _format_batch_rows(items, hints_by_file, notes, include_dates=False)
     corr_schema = {
         "type": "object",
         "properties": {
@@ -1620,9 +1636,9 @@ def interactive_review_loop(
                 updates = parse_nl_corrections(reply, items, hints_by_file, notes, cfg, args)
             except Exception as exc:
                 print(
-                f"UYARI: Talimat anlaşılamadı ({type(exc).__name__}). 'no=kategori' biçimini deneyin.",
-                flush=True,
-            )
+                    f"UYARI: Talimat anlaşılamadı ({type(exc).__name__}). 'no=kategori' biçimini deneyin.",
+                    flush=True,
+                )
                 continue
         if not updates:
             print("Eşleşen bir değişiklik bulunamadı.", flush=True)

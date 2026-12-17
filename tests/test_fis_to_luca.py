@@ -12,7 +12,7 @@ from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-import fis_to_luca as fl  # noqa: E402
+import fis_to_luca as fl
 
 
 def test_detect_e_arsiv_variants() -> None:
