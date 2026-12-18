@@ -100,6 +100,9 @@ def test_build_luca_rows_knv_770_and_ea_tagging() -> None:
 
     rows = fl.build_luca_rows(items, cfg)
     df = fl.build_df(rows, "2026/12/0001", "15.12.2026", cfg)
+    assert list(df.columns) == fl.COLS
+    assert len(df.columns) == 14
+    assert "TC/Vergi No" not in df.columns
 
     assert set(df["Evrak No"]) == {1}
     assert set(df["Belge Türü"]) == {"MF"}
@@ -148,6 +151,9 @@ def test_custom_company_config(tmp_path: Path) -> None:
     ]
     rows = fl.build_luca_rows(items, cfg)
     df = fl.build_df(rows, "2026/12/0001", "15.12.2026", cfg)
+    assert list(df.columns) == fl.COLS
+    assert len(df.columns) == 14
+    assert "TC/Vergi No" not in df.columns
     assert list(df["Hesap Kodu"]) == ["770.02.0007", "191.01.20", "335.01.0002"]
 
 

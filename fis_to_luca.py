@@ -82,7 +82,6 @@ COLS = [
     "Para Birimi",
     "Kur",
     "Döviz Tutar",
-    "TC/Vergi No",
 ]
 
 DEFAULT_CONFIG: dict = {
@@ -996,7 +995,7 @@ def build_df(
     fis_date: str,
     cfg: dict,
 ) -> pd.DataFrame:
-    """Build Luca 14/15-column DataFrame and verify Borç == Alacak in Decimal."""
+    """Build Luca 14-column DataFrame and verify Borç == Alacak in Decimal."""
     data = [
         {
             "Fiş No": fis_no,
@@ -1013,7 +1012,6 @@ def build_df(
             "Para Birimi": cfg["para_birimi"],
             "Kur": None,
             "Döviz Tutar": None,
-            "TC/Vergi No": None,
         }
         for hesap, borc, alacak, detay in rows
     ]
@@ -1046,7 +1044,6 @@ def write_xlsx(df: pd.DataFrame, out: Path) -> None:
             "L": 10,
             "M": 6,
             "N": 14,
-            "O": 14,
         }
         for col, w in widths.items():
             ws.column_dimensions[col].width = w
