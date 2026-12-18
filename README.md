@@ -19,7 +19,7 @@ PDF/görsel POS ve ÖKC fişleri ile e-Arşiv faturalarından GPU hızlandırmal
   - **İstisna:** Aralık 2026 fişleri için tarih **`15.12.2026`**
 - **Evrak Tarihi:** şimdilik fiş tarihiyle aynı
 - **Para Birimi:** TRY
-- **Miktar / Kur / Döviz Tutar / TC/Vergi No:** boş (zorunlu değil)
+- **Miktar / Kur / Döviz Tutar:** boş (zorunlu değil)
 - **Borç = Alacak** (script `Decimal` denge kontrolü yapar; denge yoksa durur)
 
 ## 4. Varsayılan Hesap Eşleştirme
