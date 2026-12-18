@@ -229,6 +229,29 @@ def test_pdf_scale_caps_huge_whatsapp_scans_and_summary_range() -> None:
     yr_no_table = fl._find_summary_y_range([(0.70, 0.78)], rate_ys=[(0.50, 0.55)], has_table=False)
     assert yr_no_table[0] <= 0.48 and yr_no_table[1] >= 0.80
 
+
+def test_nine_prefixed_ocr_rates_detected_and_parsed() -> None:
+    # Line 362: rows_from_paddle_result must detect 901/91/910/920 rate lines for summary_y_range.
+    for tok in ("901", "91", "910", "920"):
+        res = {
+            "rec_texts": [tok, "TOPKDV *10,00"],
+            "rec_scores": [0.95, 0.95],
+            "rec_boxes": [[10, 480, 50, 500], [10, 720, 180, 740]],
+        }
+        _, metrics = fl.rows_from_paddle_result(res, img_height=1000)
+        assert metrics["summary_y_range"] is not None, f"{tok} not detected as rate line"
+        assert metrics["summary_y_range"][0] <= 0.46
+
+    # Line 782: merged single-token lines with 9-prefixed OCR misreads must parse cleanly.
+    merged_ocr = "A | 901 *70,00\nB | 91 *10,00\nC | 910 *100,00\nD | 920 *500,00\n"
+    pairs = fl._extract_pos_line_items(merged_ocr, {1, 10, 20})
+    assert pairs == [
+        (1, Decimal("70.00")),
+        (1, Decimal("10.00")),
+        (10, Decimal("100.00")),
+        (20, Decimal("500.00")),
+    ]
+
     # With KDV table, keep tight crop around table
     yr_table = fl._find_summary_y_range([(0.81, 0.90)], rate_ys=[(0.26, 0.28)], has_table=True)
     assert yr_table[0] >= 0.75

@@ -359,7 +359,7 @@ def rows_from_paddle_result(res: dict, img_height: int) -> tuple[str, dict]:
                 kdv_ys.append((y1 / h_ref, y2 / h_ref))
             elif any(kw in up for kw in SUMMARY_KEYWORDS):
                 kdv_ys.append((y1 / h_ref, y2 / h_ref))
-            elif re.match(r"^(?:%\s*0?(?:1|10|20)|[82x](?:01|10|20)|81)\b", up):
+            elif re.match(r"^(?:%\s*0?(?:1|10|20)|[892x](?:01|10|20)|[89]1)\b", up):
                 rate_ys.append((y1 / h_ref, y2 / h_ref))
 
     items.sort(key=lambda t: (t[0], t[1]))
