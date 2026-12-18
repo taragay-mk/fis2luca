@@ -29,5 +29,5 @@ jobs:
       - name: Pytest
         run: >
           uv run --python 3.12
-          --with pytest --with pypdfium2 --with pandas --with openpyxl --with pillow --with requests
+          --with pytest --with pypdfium2 --with openpyxl --with pillow --with requests
           pytest -v tests

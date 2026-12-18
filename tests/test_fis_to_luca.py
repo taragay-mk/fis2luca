@@ -99,27 +99,27 @@ def test_build_luca_rows_knv_770_and_ea_tagging() -> None:
     ]
 
     rows = fl.build_luca_rows(items, cfg)
-    df = fl.build_df(rows, "2026/12/0001", "15.12.2026", cfg)
-    assert list(df.columns) == fl.COLS
-    assert len(df.columns) == 14
-    assert "TC/Vergi No" not in df.columns
+    records = fl.build_df(rows, "2026/12/0001", "15.12.2026", cfg)
+    assert list(records[0].keys()) == fl.COLS
+    assert len(records[0]) == 14
+    assert "TC/Vergi No" not in records[0]
 
-    assert set(df["Evrak No"]) == {1}
-    assert set(df["Belge Türü"]) == {"MF"}
+    assert {r["Evrak No"] for r in records} == {1}
+    assert {r["Belge Türü"] for r in records} == {"MF"}
 
-    hotel_rows = df[df["Hesap Kodu"] == "770.02.0019"]
-    assert list(hotel_rows["Borç"]) == [5405.41, 54.05]
-    assert list(hotel_rows["Detay Açıklama"]) == [
+    hotel_rows = [r for r in records if r["Hesap Kodu"] == "770.02.0019"]
+    assert [r["Borç"] for r in hotel_rows] == [5405.41, 54.05]
+    assert [r["Detay Açıklama"] for r in hotel_rows] == [
         "Seyahat ve konaklama giderleri",
         "Konaklama vergisi giderleri",
     ]
 
-    ea_rows = df[df["Detay Açıklama"].str.startswith("EA-")]
+    ea_rows = [r for r in records if str(r["Detay Açıklama"]).startswith("EA-")]
     assert len(ea_rows) == 3
-    assert set(ea_rows["Hesap Kodu"]) == {"740.01.0103", "191.108.01", "191.108.20"}
+    assert {r["Hesap Kodu"] for r in ea_rows} == {"740.01.0103", "191.108.01", "191.108.20"}
 
-    borc = sum(Decimal(str(x)) for x in df["Borç"].dropna())
-    alacak = sum(Decimal(str(x)) for x in df["Alacak"].dropna())
+    borc = sum(Decimal(str(r["Borç"])) for r in records if r["Borç"] is not None)
+    alacak = sum(Decimal(str(r["Alacak"])) for r in records if r["Alacak"] is not None)
     assert borc == alacak == Decimal("14359.89")
 
 
@@ -150,11 +150,26 @@ def test_custom_company_config(tmp_path: Path) -> None:
         }
     ]
     rows = fl.build_luca_rows(items, cfg)
-    df = fl.build_df(rows, "2026/12/0001", "15.12.2026", cfg)
-    assert list(df.columns) == fl.COLS
-    assert len(df.columns) == 14
-    assert "TC/Vergi No" not in df.columns
-    assert list(df["Hesap Kodu"]) == ["770.02.0007", "191.01.20", "335.01.0002"]
+    records = fl.build_df(rows, "2026/12/0001", "15.12.2026", cfg)
+    assert list(records[0].keys()) == fl.COLS
+    assert len(records[0]) == 14
+    assert "TC/Vergi No" not in records[0]
+    assert [r["Hesap Kodu"] for r in records] == ["770.02.0007", "191.01.20", "335.01.0002"]
+
+    import openpyxl
+
+    out_xlsx = tmp_path / "luca_out.xlsx"
+    fl.write_xlsx(records, out_xlsx)
+    wb = openpyxl.load_workbook(out_xlsx)
+    assert wb.sheetnames == ["Fiş Aktarım Şablon"]
+    ws = wb["Fiş Aktarım Şablon"]
+    assert ws.max_column == 14
+    assert [ws.cell(1, c).value for c in range(1, 15)] == fl.COLS
+    assert [ws.cell(r, 4).value for r in range(2, ws.max_row + 1)] == [
+        "770.02.0007",
+        "191.01.20",
+        "335.01.0002",
+    ]
 
 
 def test_pypdfium2_render_and_collect(tmp_path: Path) -> None:
@@ -294,8 +309,8 @@ def test_structured_corrections_and_rebalance() -> None:
     assert len(manual_docs) == 1 and manual_docs[0]["file"] == "b.pdf"
     assert len(logs) == 2
 
-    df = fl.build_df(fl.build_luca_rows(new_items, cfg), "2026/11/0001", "30.11.2026", cfg)
-    assert list(df["Hesap Kodu"]) == ["740.02.0015", "191.108.20", "336.01.0019"]
+    records = fl.build_df(fl.build_luca_rows(new_items, cfg), "2026/11/0001", "30.11.2026", cfg)
+    assert [r["Hesap Kodu"] for r in records] == ["740.02.0015", "191.108.20", "336.01.0019"]
 
 
 def test_recursive_folder_and_one_level_zip_in_zip(tmp_path: Path) -> None:

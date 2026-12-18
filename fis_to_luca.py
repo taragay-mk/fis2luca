@@ -4,7 +4,6 @@
 # dependencies = [
 #     "paddleocr>=3.0",
 #     "paddlepaddle-gpu==3.3.1",
-#     "pandas>=2.0",
 #     "openpyxl>=3.1",
 #     "pillow>=10.0",
 #     "pypdfium2>=4.30",
@@ -58,7 +57,7 @@ from pathlib import Path
 
 os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")
 
-import pandas as pd
+import openpyxl
 import pypdfium2 as pdfium
 import requests
 from PIL import Image, ImageEnhance, ImageOps
@@ -994,9 +993,9 @@ def build_df(
     fis_no: str,
     fis_date: str,
     cfg: dict,
-) -> pd.DataFrame:
-    """Build Luca 14-column DataFrame and verify Borç == Alacak in Decimal."""
-    data = [
+) -> list[dict[str, object]]:
+    """Build Luca 14-column record list and verify Borç == Alacak in Decimal."""
+    data: list[dict[str, object]] = [
         {
             "Fiş No": fis_no,
             "Fiş Tarihi": fis_date,
@@ -1015,38 +1014,42 @@ def build_df(
         }
         for hesap, borc, alacak, detay in rows
     ]
-    df = pd.DataFrame(data, columns=COLS)
-    borc_top = sum((dec(x) for x in df["Borç"].dropna()), Decimal("0.00"))
-    alacak_top = sum((dec(x) for x in df["Alacak"].dropna()), Decimal("0.00"))
+    borc_top = sum((dec(r["Borç"]) for r in data if r["Borç"] is not None), Decimal("0.00"))
+    alacak_top = sum((dec(r["Alacak"]) for r in data if r["Alacak"] is not None), Decimal("0.00"))
     if borc_top != alacak_top:
         raise SystemExit(f"Denge yok: Borç={borc_top:.2f} Alacak={alacak_top:.2f}")
-    return df
+    return data
 
 
-def write_xlsx(df: pd.DataFrame, out: Path) -> None:
+def write_xlsx(rows: list[dict[str, object]], out: Path) -> None:
     """Write Luca 'Fiş Aktarım Şablon' sheet with pre-sized column widths."""
     out.parent.mkdir(parents=True, exist_ok=True)
-    with pd.ExcelWriter(out, engine="openpyxl") as writer:
-        df.to_excel(writer, index=False, sheet_name="Fiş Aktarım Şablon")
-        ws = writer.sheets["Fiş Aktarım Şablon"]
-        widths = {
-            "A": 16,
-            "B": 12,
-            "C": 16,
-            "D": 14,
-            "E": 10,
-            "F": 12,
-            "G": 52,
-            "H": 14,
-            "I": 14,
-            "J": 8,
-            "K": 10,
-            "L": 10,
-            "M": 6,
-            "N": 14,
-        }
-        for col, w in widths.items():
-            ws.column_dimensions[col].width = w
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    assert ws is not None
+    ws.title = "Fiş Aktarım Şablon"
+    ws.append(COLS)
+    for rec in rows:
+        ws.append([rec[c] for c in COLS])
+    widths = {
+        "A": 16,
+        "B": 12,
+        "C": 16,
+        "D": 14,
+        "E": 10,
+        "F": 12,
+        "G": 52,
+        "H": 14,
+        "I": 14,
+        "J": 8,
+        "K": 10,
+        "L": 10,
+        "M": 6,
+        "N": 14,
+    }
+    for col, w in widths.items():
+        ws.column_dimensions[col].width = w
+    wb.save(out)
 
 
 def format_slip_summary(tag_prefix: str, idx: int, total: int, dt: float, data: dict) -> str:
@@ -1326,7 +1329,7 @@ def _tag_slip_metadata(data: dict, label: str, round_num: int, issues: list[str]
 
 
 def export_outputs(items: list[dict], manual_docs: list[dict], cfg: dict, args: argparse.Namespace) -> None:
-    """Validate duplicates, save sidecar JSON, build balanced DataFrame, and write Luca .xlsx."""
+    """Validate duplicates, save sidecar JSON, build balanced rows, and write Luca .xlsx."""
     if manual_docs:
         print("\n=== MANUEL İŞLEM GEREKLİ (Excel'e dahil edilmedi) ===")
         for md in manual_docs:
@@ -1370,11 +1373,11 @@ def export_outputs(items: list[dict], manual_docs: list[dict], cfg: dict, args: 
 
     _write_sidecar_json(json_out, items, manual_docs)
     fis_no, fis_date = resolve_period_dates(items, args.fis_no, args.date)
-    df = build_df(build_luca_rows(items, cfg), fis_no, fis_date, cfg)
-    write_xlsx(df, out)
+    records = build_df(build_luca_rows(items, cfg), fis_no, fis_date, cfg)
+    write_xlsx(records, out)
 
-    borc = sum((dec(x) for x in df["Borç"].dropna()), Decimal("0.00"))
-    alacak = sum((dec(x) for x in df["Alacak"].dropna()), Decimal("0.00"))
+    borc = sum((dec(r["Borç"]) for r in records if r["Borç"] is not None), Decimal("0.00"))
+    alacak = sum((dec(r["Alacak"]) for r in records if r["Alacak"] is not None), Decimal("0.00"))
     print(f"\nOK   {out}")
     print(f"JSON {json_out}")
     print(
