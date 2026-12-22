@@ -1,0 +1,12 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+reviews:
+  profile: assertive
+  auto_review:
+    enabled: true
+    drafts: false
+  path_instructions:
+    - path: "**/*.py"
+      instructions: |
+        - Enforce McCabe complexity <= 12; flag overly complex functions and suggest splitting them.
+        - Prefer `uv` for tooling/execution and stdlib/`openpyxl`/`xlsxwriter` over `pandas`.
+        - Flag any accounting, tax, currency, or rounding regressions (e.g., float arithmetic where Decimal/quantize is needed, inconsistent rounding modes, or broken debit/credit balance checks).
