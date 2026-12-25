@@ -20,14 +20,14 @@ jobs:
       - name: Set up Python 3.12
         run: uv python install 3.12
 
+      - name: Install dependencies
+        run: uv sync --frozen --extra dev
+
       - name: Ruff lint
-        run: uv run --python 3.12 --with ruff ruff check fis_to_luca.py tests
+        run: uv run ruff check fis_to_luca.py tests
 
       - name: Ruff format check
-        run: uv run --python 3.12 --with ruff ruff format --check fis_to_luca.py tests
+        run: uv run ruff format --check fis_to_luca.py tests
 
       - name: Pytest
-        run: >
-          uv run --python 3.12
-          --with pytest --with pypdfium2 --with openpyxl --with pillow --with requests
-          pytest -v tests
+        run: uv run pytest -v tests

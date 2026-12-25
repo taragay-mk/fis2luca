@@ -1,3 +1,29 @@
+[project]
+name = "fis2luca"
+version = "1.8.0"
+description = "GPU-first two-round local OCR (PP-OCRv6 + Ollama) to Luca ERP Masraf Beyani XLSX generator."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.12,<3.14"
+# Core CPU dependencies shared by CLI and tests.
+# GPU OCR dependencies (paddleocr, paddlepaddle-gpu from cu130 index) live in
+# fis_to_luca.py's PEP 723 inline script header so CI stays lightweight.
+dependencies = [
+    "openpyxl>=3.1",
+    "pillow>=10.0",
+    "pypdfium2>=4.30",
+    "requests>=2.31",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.6",
+]
+
+[tool.uv]
+package = false
+
 [tool.ruff]
 line-length = 120
 target-version = "py312"
