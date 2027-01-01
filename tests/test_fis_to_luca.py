@@ -363,13 +363,15 @@ def test_select_runtime_models_large_vulkan_pc(monkeypatch) -> None:
     installed = [
         {"name": "qwen2.5:7b"},
         {"name": "gemma4:12b"},
+        {"name": "gemma4:26b"},
+        {"name": "qwen3:30b-a3b"},
         {"name": "qwen3.5:9b"},
-        {"name": "qwen2.5-coder:14b"},
         {"name": "qwen3-vl:8b"},
         {"name": "glm-ocr:latest"},
         {"name": "gpt-oss:20b"},
     ]
     caps = {
+        "gemma4:26b": {"completion", "vision"},
         "qwen3-vl:8b": {"completion", "vision"},
         "qwen3.5:9b": {"completion", "vision", "thinking"},
         "gemma4:12b": {"completion", "vision"},
@@ -384,8 +386,47 @@ def test_select_runtime_models_large_vulkan_pc(monkeypatch) -> None:
     sel = fl.select_runtime_models("auto", "auto", "auto", "auto", fl.OLLAMA_CHAT_URL)
     assert sel["ocr_engine"] == "ollama-ocr"
     assert sel["ocr_model"] == "glm-ocr:latest"
-    assert sel["r1_model"] == "gemma4:12b"
-    assert sel["r2_model"] == "qwen3-vl:8b"
+    assert sel["r1_model"] == "qwen3:30b-a3b"
+    assert sel["r2_model"] == "gemma4:26b"
+
+
+def test_call_ollama_uses_stable_num_ctx_and_keep_alive(monkeypatch) -> None:
+    captured_payloads: list[dict] = []
+
+    class FakeResp:
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return {"message": {"content": '{"gross_total": 100.0}'}}
+
+    class FakeSession:
+        def post(self, _url: str, json: dict, timeout: float) -> FakeResp:
+            captured_payloads.append(json)
+            return FakeResp()
+
+    monkeypatch.setattr(fl, "_get_http_session", lambda: FakeSession())
+    fl.call_ollama("qwen3:30b-a3b", "short", False, fl.OLLAMA_CHAT_URL, 30.0, {})
+    fl.call_ollama("qwen3:30b-a3b", "x" * 3000, False, fl.OLLAMA_CHAT_URL, 30.0, {})
+    assert [p["options"]["num_ctx"] for p in captured_payloads] == [fl.DEFAULT_NUM_CTX, fl.DEFAULT_NUM_CTX]
+    assert [p["keep_alive"] for p in captured_payloads] == [fl.DEFAULT_KEEP_ALIVE, fl.DEFAULT_KEEP_ALIVE]
+
+
+def test_ollama_ocr_reuses_img_r1(tmp_path: Path, monkeypatch) -> None:
+    img = tmp_path / "already_rendered.png"
+    Image.new("RGB", (100, 120), color="white").save(img)
+    doc = {"label": "doc.pdf", "source_file": tmp_path / "doc.pdf", "page_index": 0, "img_r1": img}
+
+    def fail_render(*_args, **_kwargs):
+        raise AssertionError("render_hires_for_doc should not be called when img_r1 exists")
+
+    monkeypatch.setattr(fl, "render_hires_for_doc", fail_render)
+    monkeypatch.setattr(fl, "call_ollama_ocr", lambda *_args: "YATIK DONER\nTOPKDV *31,91\nTOPLAM *351,00")
+    monkeypatch.setattr(fl, "unload_ollama_model", lambda *_args: None)
+
+    passed, skipped = fl.run_round1_ollama_ocr_stage([doc], tmp_path, "glm-ocr:latest", fl.OLLAMA_CHAT_URL, 1600, 30.0)
+    assert [d["label"] for d in passed] == ["doc.pdf"]
+    assert skipped == []
 
 
 def test_select_runtime_models_small_cuda_pc(monkeypatch) -> None:
@@ -648,3 +689,94 @@ def test_load_config_validation_and_safe_xlsx_and_zip(tmp_path: Path) -> None:
     corrupt = tmp_path / "bad.zip"
     corrupt.write_bytes(b"not a zip")
     assert fl._expand_input_files([corrupt], tmp_path / "work") == []
+
+
+def test_model_benchmark_save_load_and_ranking_override(tmp_path: Path, monkeypatch) -> None:
+    installed = [
+        {"name": "qwen3:30b-a3b"},
+        {"name": "gemma4:26b"},
+        {"name": "glm-ocr:latest"},
+    ]
+    caps = {"gemma4:26b": {"completion", "vision"}, "glm-ocr:latest": {"completion", "vision"}}
+    monkeypatch.setattr(fl, "list_ollama_models", lambda _url: installed)
+    monkeypatch.setattr(fl, "get_ollama_model_capabilities", lambda m, _url: caps.get(m, set()))
+    monkeypatch.setattr(fl, "detect_local_gpu_memory_gb", lambda: 26.0)
+    monkeypatch.setattr(fl, "is_paddle_cuda_available", lambda: False)
+    monkeypatch.setattr(fl, "unload_ollama_model", lambda *_args: None)
+
+    monkeypatch.setattr(
+        fl,
+        "call_ollama_ocr",
+        lambda *_args: "YATIK DONER\nTOPKDV *31,91\nTOPLAM *351,00",
+    )
+
+    def fake_ollama(model, _prompt, _think, _url, _timeout, _schema, image_b64=None):
+        if model == "qwen3:30b-a3b":
+            return {
+                "merchant": "YATIK DONER",
+                "date": "04.12.2026",
+                "fis_no": "0025",
+                "is_e_arsiv": False,
+                "category": "yemek_ikram",
+                "gross_total": 351.0,
+                "kdv_total": 31.91,
+                "konaklama_vergisi": 0.0,
+                "kdv_breakdown": [{"rate": 10, "kdv": 31.91, "gross": 351.0}],
+            }
+        return {
+            "merchant": "YATIK DONER",
+            "date": "04.12.2026",
+            "fis_no": "0025",
+            "is_e_arsiv": False,
+            "category": "yemek_ikram",
+            "gross_total": 351.0,
+            "kdv_total": 31.91,
+            "konaklama_vergisi": 0.0,
+            "kdv_breakdown": [{"rate": 10, "kdv": 31.91, "gross": 351.0}],
+        }
+
+    monkeypatch.setattr(fl, "call_ollama", fake_ollama)
+
+    ranking_path = tmp_path / "model_ranking.json"
+    ranking = fl.run_model_benchmark(fl.OLLAMA_CHAT_URL, fl.load_config(None), ranking_path)
+    loaded = fl.load_model_ranking(ranking_path)
+    assert loaded is not None and loaded["selected"] == ranking["selected"]
+    assert loaded["selected"]["r1_model"] in {"qwen3:30b-a3b", "gemma4:26b"}
+    assert loaded["selected"]["r2_model"] == "gemma4:26b"
+
+    # Saved ranking is applied on auto selection, and detects newly pulled models
+    installed.append({"name": "new-model:7b"})
+    sel = fl.select_runtime_models("auto", "auto", "auto", "auto", fl.OLLAMA_CHAT_URL, ranking=loaded)
+    assert sel["ranking_used"] is True
+    assert sel["new_models"] == ["new-model:7b"]
+
+    # Explicit CLI override always wins over saved ranking
+    ovr = fl.select_runtime_models("custom:1b", "auto", "ollama-ocr", "auto", fl.OLLAMA_CHAT_URL, ranking=loaded)
+    assert ovr["r1_model"] == "custom:1b"
+    assert ovr["ocr_engine"] == "ollama-ocr"
+
+
+def test_unified_ram_safety_skips_oversized_models(monkeypatch) -> None:
+    gib = 1024**3
+    installed = [
+        {"name": "gemma4:26b", "size": int(18.0 * gib)},
+        {"name": "qwen3:30b-a3b", "size": int(18.0 * gib)},
+        {"name": "gemma4:12b", "size": int(8.0 * gib)},
+        {"name": "glm-ocr:latest", "size": int(2.7 * gib)},
+    ]
+    caps = {
+        "gemma4:26b": {"completion", "vision"},
+        "gemma4:12b": {"completion", "vision"},
+        "glm-ocr:latest": {"completion", "vision"},
+    }
+    monkeypatch.setattr(fl, "list_ollama_models", lambda _url: installed)
+    monkeypatch.setattr(fl, "get_ollama_model_capabilities", lambda m, _url: caps.get(m, set()))
+    monkeypatch.setattr(fl, "detect_local_gpu_memory_gb", lambda: 26.0)
+    monkeypatch.setattr(fl, "detect_safe_model_max_gb", lambda: 15.2)
+    monkeypatch.setattr(fl, "is_paddle_cuda_available", lambda: False)
+
+    sel = fl.select_runtime_models("auto", "auto", "auto", "auto", fl.OLLAMA_CHAT_URL)
+    assert sel["r1_model"] == "gemma4:12b"
+    assert sel["r2_model"] == "gemma4:12b"
+    assert sel["ocr_model"] == "glm-ocr:latest"
+    assert sel["skipped_oversized"] == ["gemma4:26b", "qwen3:30b-a3b"]
