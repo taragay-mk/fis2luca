@@ -475,3 +475,47 @@ def test_ollama_base_url_and_match_helpers() -> None:
     assert fl._match_installed_model("glm-ocr", ["glm-ocr:latest"]) == "glm-ocr:latest"
     assert fl._match_installed_model("glm-ocr:latest", ["glm-ocr"]) == "glm-ocr"
     assert fl._match_installed_model("missing", ["glm-ocr:latest"]) is None
+
+
+def test_round2_vision_full_image_and_prompt_without_ocr(tmp_path: Path, monkeypatch) -> None:
+    import argparse
+
+    img = tmp_path / "tall.png"
+    Image.new("RGB", (200, 600), color="white").save(img)
+    doc = {"label": "tall.png", "source_file": img, "page_index": 0, "img_r1": img}
+
+    captured: dict[str, object] = {}
+
+    def fake_crop(_path: Path, y_range=None, max_w: int = 1200, enhance: bool = False) -> str:
+        captured["y_range"] = y_range
+        return "ZmFrZQ=="
+
+    def fake_ollama(_model, prompt, _think, _url, _timeout, _schema, image_b64=None) -> dict:
+        captured["prompt"] = prompt
+        return {
+            "merchant": "TEST KAFE",
+            "date": "01.01.2027",
+            "fis_no": "0001",
+            "is_e_arsiv": False,
+            "category": "yemek_ikram",
+            "gross_total": 110.0,
+            "kdv_total": 10.0,
+            "konaklama_vergisi": 0.0,
+            "kdv_breakdown": [{"rate": 10, "kdv": 10.0, "gross": 110.0}],
+        }
+
+    monkeypatch.setattr(fl, "crop_summary_b64", fake_crop)
+    monkeypatch.setattr(fl, "call_ollama", fake_ollama)
+    monkeypatch.setattr(fl, "unload_ollama_model", lambda _m, _u: None)
+
+    args = argparse.Namespace(
+        r1_model="gemma4:12b",
+        r2_model="qwen3-vl:8b",
+        ollama_url=fl.OLLAMA_CHAT_URL,
+        r2_timeout=45.0,
+        include_flagged=False,
+    )
+    recovered, manual = fl.run_round2_vision_stage([(doc, "no ocr")], tmp_path, "BASE", {}, {1, 10, 20}, args)
+    assert len(recovered) == 1 and not manual
+    assert captured["y_range"] is None
+    assert "Tur 1 OCR metni yok" in str(captured["prompt"])

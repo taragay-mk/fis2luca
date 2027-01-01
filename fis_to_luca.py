@@ -1574,9 +1574,18 @@ def run_round2_vision_stage(
         hires_img = render_hires_for_doc(doc, work_dir, dpi=300)
         ocr_m = doc.get("ocr_metrics") or {}
         enhance = ocr_m.get("avg_conf", 1.0) < 0.94 or ocr_m.get("low_conf_ratio", 0.0) > 0.08
-        b64 = crop_summary_b64(hires_img, y_range=doc.get("summary_y_range", [0.40, 0.90]), max_w=1200, enhance=enhance)
-        header_lines = "\n".join(doc.get("ocr_text", "").splitlines()[:12])
-        prompt = vision_bottom_prompt + (f"\n\nTUR 1 ÜST BİLGİ / FİŞ BAŞLIĞI:\n{header_lines}" if header_lines else "")
+        has_ocr = bool(doc.get("ocr_text", "").strip())
+        y_range = doc.get("summary_y_range", [0.40, 0.90]) if has_ocr else None
+        b64 = crop_summary_b64(hires_img, y_range=y_range, max_w=1200, enhance=enhance)
+        header_lines = "\n".join(doc.get("ocr_text", "").splitlines()[:12]) if has_ocr else ""
+        if header_lines:
+            prompt = f"{vision_bottom_prompt}\n\nTUR 1 ÜST BİLGİ / FİŞ BAŞLIĞI:\n{header_lines}"
+        else:
+            prompt = (
+                f"{vision_bottom_prompt}\n\n"
+                "NOT: Tur 1 OCR metni yok; görselde tüm fiş görünmektedir. "
+                "İşletme adı, tarih, fiş/belge no, kategori ve e-arşiv bilgisini de doğrudan görselden oku."
+            )
 
         t0 = time.perf_counter()
         try:
