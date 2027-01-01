@@ -357,3 +357,121 @@ def test_deduplicate_items_and_progress_bar() -> None:
     pbar = fl.ProgressBar(2, "Test")
     pbar.log("[TEST 1/2] OK")
     assert pbar.done == 1
+
+
+def test_select_runtime_models_large_vulkan_pc(monkeypatch) -> None:
+    installed = [
+        {"name": "qwen2.5:7b"},
+        {"name": "gemma4:12b"},
+        {"name": "qwen3.5:9b"},
+        {"name": "qwen2.5-coder:14b"},
+        {"name": "qwen3-vl:8b"},
+        {"name": "glm-ocr:latest"},
+        {"name": "gpt-oss:20b"},
+    ]
+    caps = {
+        "qwen3-vl:8b": {"completion", "vision"},
+        "qwen3.5:9b": {"completion", "vision", "thinking"},
+        "gemma4:12b": {"completion", "vision"},
+        "glm-ocr:latest": {"completion", "vision"},
+        "qwen2.5:7b": {"completion"},
+    }
+    monkeypatch.setattr(fl, "list_ollama_models", lambda _url: installed)
+    monkeypatch.setattr(fl, "get_ollama_model_capabilities", lambda m, _url: caps.get(m, set()))
+    monkeypatch.setattr(fl, "detect_local_gpu_memory_gb", lambda: 26.0)
+    monkeypatch.setattr(fl, "is_paddle_cuda_available", lambda: False)
+
+    sel = fl.select_runtime_models("auto", "auto", "auto", "auto", fl.OLLAMA_CHAT_URL)
+    assert sel["ocr_engine"] == "ollama-ocr"
+    assert sel["ocr_model"] == "glm-ocr:latest"
+    assert sel["r1_model"] == "gemma4:12b"
+    assert sel["r2_model"] == "qwen3-vl:8b"
+
+
+def test_select_runtime_models_small_cuda_pc(monkeypatch) -> None:
+    installed = [
+        {"name": "gemma4:e4b"},
+        {"name": "qwen3.5-9b-uncensored:latest"},
+    ]
+    caps = {
+        "gemma4:e4b": {"completion", "vision"},
+        "qwen3.5-9b-uncensored:latest": {"completion", "vision"},
+    }
+    monkeypatch.setattr(fl, "list_ollama_models", lambda _url: installed)
+    monkeypatch.setattr(fl, "get_ollama_model_capabilities", lambda m, _url: caps.get(m, set()))
+    monkeypatch.setattr(fl, "detect_local_gpu_memory_gb", lambda: 6.0)
+    monkeypatch.setattr(fl, "is_paddle_cuda_available", lambda: True)
+
+    sel = fl.select_runtime_models("auto", "auto", "auto", "auto", fl.OLLAMA_CHAT_URL)
+    assert sel["ocr_engine"] == "paddle"
+    assert sel["r1_model"] == "gemma4:e4b"
+    assert sel["r2_model"] == "qwen3.5-9b-uncensored:latest"
+
+
+def test_select_runtime_models_vision_fallback_and_overrides(monkeypatch) -> None:
+    installed = [{"name": "custom-vl:latest"}, {"name": "qwen2.5:7b"}]
+    caps = {"custom-vl:latest": {"completion", "vision"}, "qwen2.5:7b": {"completion"}}
+    monkeypatch.setattr(fl, "list_ollama_models", lambda _url: installed)
+    monkeypatch.setattr(fl, "get_ollama_model_capabilities", lambda m, _url: caps.get(m, set()))
+    monkeypatch.setattr(fl, "detect_local_gpu_memory_gb", lambda: 16.0)
+    monkeypatch.setattr(fl, "is_paddle_cuda_available", lambda: False)
+
+    sel = fl.select_runtime_models("auto", "auto", "auto", "auto", fl.OLLAMA_CHAT_URL)
+    assert sel["ocr_engine"] == "vision"
+    assert sel["r1_model"] == "qwen2.5:7b"
+    assert sel["r2_model"] == "custom-vl:latest"
+
+    ovr = fl.select_runtime_models("my-r1", "my-r2", "paddle", "my-ocr", fl.OLLAMA_CHAT_URL)
+    assert (ovr["ocr_engine"], ovr["ocr_model"], ovr["r1_model"], ovr["r2_model"]) == (
+        "paddle",
+        "my-ocr",
+        "my-r1",
+        "my-r2",
+    )
+
+
+def test_select_runtime_models_ollama_unreachable(monkeypatch) -> None:
+    monkeypatch.setattr(fl, "list_ollama_models", lambda _url: [])
+    monkeypatch.setattr(fl, "detect_local_gpu_memory_gb", lambda: None)
+    monkeypatch.setattr(fl, "is_paddle_cuda_available", lambda: False)
+
+    sel = fl.select_runtime_models("auto", "auto", "auto", "auto", fl.OLLAMA_CHAT_URL)
+    assert sel["ocr_engine"] == "vision"
+    assert sel["r1_model"] == fl.ROUND1_MODEL
+    assert sel["r2_model"] == fl.ROUND2_VISION_MODEL
+
+
+def test_ollama_ocr_stage_passes_and_skips(tmp_path: Path, monkeypatch) -> None:
+    img_ok = tmp_path / "ok.png"
+    img_bad = tmp_path / "bad.png"
+    Image.new("RGB", (100, 120), color="white").save(img_ok)
+    Image.new("RGB", (100, 120), color="white").save(img_bad)
+
+    docs = [
+        {"label": "ok.png", "source_file": img_ok, "page_index": 0, "img_r1": img_ok},
+        {"label": "bad.png", "source_file": img_bad, "page_index": 0, "img_r1": img_bad},
+    ]
+
+    def fake_ocr(_model: str, _b64: str, _url: str, _timeout: float) -> str:
+        fake_ocr.calls += 1
+        if fake_ocr.calls == 1:
+            return "YATIK DONER\nTOPKDV *31,91\nTOPLAM *351,00"
+        return ""
+
+    fake_ocr.calls = 0
+    unloaded: list[str] = []
+    monkeypatch.setattr(fl, "call_ollama_ocr", fake_ocr)
+    monkeypatch.setattr(fl, "unload_ollama_model", lambda m, _u: unloaded.append(m))
+
+    passed, skipped = fl.run_round1_ollama_ocr_stage(docs, tmp_path, "glm-ocr:latest", fl.OLLAMA_CHAT_URL, 1600, 30.0)
+    assert [d["label"] for d in passed] == ["ok.png"]
+    assert [d["label"] for d, _ in skipped] == ["bad.png"]
+    assert unloaded == ["glm-ocr:latest"]
+
+
+def test_ollama_base_url_and_match_helpers() -> None:
+    assert fl._ollama_base_url("http://127.0.0.1:11434/api/chat") == "http://127.0.0.1:11434"
+    assert fl._ollama_base_url("http://localhost:11434/") == "http://localhost:11434"
+    assert fl._match_installed_model("glm-ocr", ["glm-ocr:latest"]) == "glm-ocr:latest"
+    assert fl._match_installed_model("glm-ocr:latest", ["glm-ocr"]) == "glm-ocr"
+    assert fl._match_installed_model("missing", ["glm-ocr:latest"]) is None

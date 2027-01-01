@@ -65,6 +65,32 @@ from PIL import Image, ImageEnhance, ImageOps
 OLLAMA_CHAT_URL = "http://127.0.0.1:11434/api/chat"
 ROUND1_MODEL = "gemma4:e4b"
 ROUND2_VISION_MODEL = "qwen3.5-9b-uncensored:latest"
+OLLAMA_OCR_DEFAULT_MODEL = "glm-ocr"
+OLLAMA_OCR_PROMPT = "Text Recognition:"
+OCR_ENGINE_CHOICES = ("auto", "paddle", "ollama-ocr", "vision")
+SMALL_VRAM_CUTOFF_GB = 10.0
+ROUND1_MODEL_PREFERENCES_LARGE = (
+    "gemma4:12b",
+    "qwen3.5:9b",
+    "gemma4:e4b",
+    "qwen2.5:7b",
+    "gpt-oss:20b",
+    "qwen2.5-coder:14b",
+)
+ROUND1_MODEL_PREFERENCES_SMALL = (
+    "gemma4:e4b",
+    "qwen2.5:7b",
+    "qwen3.5:9b",
+    "gemma4:12b",
+)
+ROUND2_VISION_PREFERENCES = (
+    "qwen3-vl:8b",
+    "qwen3.5:9b",
+    "qwen3.5-9b-uncensored:latest",
+    "gemma4:12b",
+    "gemma4:e4b",
+)
+OLLAMA_OCR_PREFERENCES = ("glm-ocr", "glm-ocr:latest")
 
 COLS = [
     "Fiş No",
@@ -671,6 +697,245 @@ def crop_summary_b64(
         return base64.b64encode(buf.getvalue()).decode("ascii")
 
 
+def _ollama_base_url(chat_url: str) -> str:
+    """Derive Ollama server root URL from a chat endpoint URL."""
+    base = chat_url.rstrip("/")
+    idx = base.find("/api/")
+    return base[:idx] if idx != -1 else base
+
+
+def _match_installed_model(preferred: str, installed: list[str]) -> str | None:
+    """Match a preferred model name against installed tags (allowing optional :latest)."""
+    if preferred in installed:
+        return preferred
+    if ":" not in preferred:
+        candidate = f"{preferred}:latest"
+        if candidate in installed:
+            return candidate
+    elif preferred.endswith(":latest"):
+        bare = preferred.removesuffix(":latest")
+        if bare in installed:
+            return bare
+    return None
+
+
+def _pick_from_preferences(preferences: tuple[str, ...], installed: list[str]) -> str | None:
+    for pref in preferences:
+        matched = _match_installed_model(pref, installed)
+        if matched is not None:
+            return matched
+    return None
+
+
+def _is_ocr_model_name(name: str) -> bool:
+    return "ocr" in name.lower()
+
+
+def _is_embed_model_name(name: str) -> bool:
+    low = name.lower()
+    return "embed" in low or "bge-" in low or "nomic" in low
+
+
+def _read_amd_sysfs_memory_gb() -> float | None:
+    """Sum VRAM and GTT totals across AMD DRM devices (covers iGPU/Vulkan APUs)."""
+    drm_root = Path("/sys/class/drm")
+    if not drm_root.exists():
+        return None
+    best = 0
+    for card in drm_root.glob("card*/device"):
+        vram_file = card / "mem_info_vram_total"
+        gtt_file = card / "mem_info_gtt_total"
+        total = 0
+        for fp in (vram_file, gtt_file):
+            if fp.is_file():
+                with contextlib.suppress(OSError, ValueError):
+                    total += int(fp.read_text(encoding="utf-8").strip())
+        if total > best:
+            best = total
+    return round(best / (1024**3), 2) if best > 0 else None
+
+
+def _read_nvidia_memory_gb() -> float | None:
+    with contextlib.suppress(OSError, subprocess.SubprocessError, ValueError):
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+            text=True,
+            timeout=5,
+            stderr=subprocess.DEVNULL,
+        )
+        vals = [int(ln.strip()) for ln in out.splitlines() if ln.strip().isdigit()]
+        if vals:
+            return round(max(vals) / 1024.0, 2)
+    return None
+
+
+def detect_local_gpu_memory_gb() -> float | None:
+    """Detect available GPU memory (GiB) via NVIDIA SMI or Linux AMDGPU sysfs."""
+    nv = _read_nvidia_memory_gb()
+    if nv is not None:
+        return nv
+    return _read_amd_sysfs_memory_gb()
+
+
+def is_paddle_cuda_available() -> bool:
+    """Return True only when paddlepaddle-gpu with at least one CUDA device is importable."""
+    try:
+        import paddle
+
+        return bool(paddle.device.is_compiled_with_cuda() and paddle.device.cuda.device_count() > 0)
+    except Exception:
+        return False
+
+
+def list_ollama_models(chat_url: str, timeout: float = 5.0) -> list[dict]:
+    """Query Ollama /api/tags and return installed model descriptors."""
+    url = f"{_ollama_base_url(chat_url)}/api/tags"
+    try:
+        resp = requests.get(url, timeout=timeout)
+        resp.raise_for_status()
+        models = resp.json().get("models") or []
+        return [m for m in models if isinstance(m, dict) and m.get("name")]
+    except Exception:
+        return []
+
+
+def get_ollama_model_capabilities(model: str, chat_url: str, timeout: float = 5.0) -> set[str]:
+    """Query Ollama /api/show for a model's declared capabilities (e.g. vision, tools)."""
+    url = f"{_ollama_base_url(chat_url)}/api/show"
+    try:
+        resp = requests.post(url, json={"model": model}, timeout=timeout)
+        resp.raise_for_status()
+        caps = resp.json().get("capabilities") or []
+        return {str(c).lower() for c in caps}
+    except Exception:
+        return set()
+
+
+def _model_supports_vision(name: str, chat_url: str, cap_cache: dict[str, set[str]]) -> bool:
+    if name not in cap_cache:
+        cap_cache[name] = get_ollama_model_capabilities(name, chat_url)
+    caps = cap_cache[name]
+    if caps:
+        return "vision" in caps
+    low = name.lower()
+    return any(tok in low for tok in ("-vl", "vision", "gemma4", "qwen3.5"))
+
+
+def _resolve_r1_model(
+    requested: str,
+    installed: list[str],
+    gpu_mem_gb: float | None,
+) -> str:
+    if requested != "auto":
+        return requested
+    prefs = (
+        ROUND1_MODEL_PREFERENCES_SMALL
+        if (gpu_mem_gb is not None and gpu_mem_gb < SMALL_VRAM_CUTOFF_GB)
+        else ROUND1_MODEL_PREFERENCES_LARGE
+    )
+    picked = _pick_from_preferences(prefs, installed)
+    if picked is not None:
+        return picked
+    for name in installed:
+        if not _is_ocr_model_name(name) and not _is_embed_model_name(name):
+            return name
+    return ROUND1_MODEL
+
+
+def _resolve_r2_model(
+    requested: str,
+    installed: list[str],
+    chat_url: str,
+    cap_cache: dict[str, set[str]],
+) -> str:
+    if requested != "auto":
+        return requested
+    for pref in ROUND2_VISION_PREFERENCES:
+        matched = _match_installed_model(pref, installed)
+        if matched is not None and _model_supports_vision(matched, chat_url, cap_cache):
+            return matched
+    for name in installed:
+        if _is_ocr_model_name(name) or _is_embed_model_name(name):
+            continue
+        if _model_supports_vision(name, chat_url, cap_cache):
+            return name
+    return ROUND2_VISION_MODEL
+
+
+def _resolve_ocr_backend(
+    requested_engine: str,
+    requested_ocr_model: str,
+    installed: list[str],
+) -> tuple[str, str]:
+    ocr_model = requested_ocr_model
+    if ocr_model == "auto":
+        matched = _pick_from_preferences(OLLAMA_OCR_PREFERENCES, installed)
+        if matched is None:
+            matched = next((n for n in installed if _is_ocr_model_name(n)), None)
+        ocr_model = matched or OLLAMA_OCR_DEFAULT_MODEL
+
+    if requested_engine != "auto":
+        return requested_engine, ocr_model
+    if is_paddle_cuda_available():
+        return "paddle", ocr_model
+    if _match_installed_model(ocr_model, installed) is not None:
+        return "ollama-ocr", ocr_model
+    return "vision", ocr_model
+
+
+def select_runtime_models(
+    r1_requested: str,
+    r2_requested: str,
+    ocr_engine_requested: str,
+    ocr_model_requested: str,
+    chat_url: str,
+) -> dict[str, object]:
+    """Select the best OCR engine and Ollama models available on the running machine."""
+    models_meta = list_ollama_models(chat_url)
+    installed = [str(m["name"]) for m in models_meta]
+    gpu_mem_gb = detect_local_gpu_memory_gb()
+    cap_cache: dict[str, set[str]] = {}
+
+    ocr_engine, ocr_model = _resolve_ocr_backend(ocr_engine_requested, ocr_model_requested, installed)
+    r1_model = _resolve_r1_model(r1_requested, installed, gpu_mem_gb)
+    r2_model = _resolve_r2_model(r2_requested, installed, chat_url, cap_cache)
+    return {
+        "ocr_engine": ocr_engine,
+        "ocr_model": ocr_model,
+        "r1_model": r1_model,
+        "r2_model": r2_model,
+        "gpu_mem_gb": gpu_mem_gb,
+        "installed_models": installed,
+    }
+
+
+def _encode_image_b64(img_path: Path, max_w: int = 1600, enhance: bool = False) -> str:
+    """Encode an image as base64 JPEG resized to max_w for Ollama multimodal requests."""
+    with Image.open(img_path) as im:
+        im = im.convert("RGB")
+        if enhance:
+            im = ImageEnhance.Contrast(ImageOps.autocontrast(im, cutoff=1)).enhance(1.25)
+        cw, ch = im.size
+        if cw > max_w:
+            im = im.resize((max_w, int(ch * max_w / cw)), Image.Resampling.LANCZOS)
+        buf = io.BytesIO()
+        im.save(buf, format="JPEG", quality=92)
+        return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def call_ollama_ocr(model: str, img_b64: str, url: str, timeout_sec: float) -> str:
+    """Run OCR on a single image via an Ollama OCR model (e.g. glm-ocr)."""
+    payload: dict = {
+        "model": model,
+        "messages": [{"role": "user", "content": OLLAMA_OCR_PROMPT, "images": [img_b64]}],
+        "stream": False,
+        "options": {"temperature": 0, "num_ctx": 8192},
+    }
+    resp = requests.post(url, json=payload, timeout=timeout_sec)
+    resp.raise_for_status()
+    return str(resp.json().get("message", {}).get("content", "")).strip()
+
+
 def unload_ollama_model(model: str, url: str) -> None:
     """Release an Ollama model from VRAM before loading another model."""
     with contextlib.suppress(Exception):
@@ -1109,6 +1374,60 @@ class ProgressBar:
             rate = self.done / elapsed if elapsed > 0.05 and self.done > 0 else 0.0
             eta = self._fmt_sec((self.total - self.done) / rate) if rate > 0 else "--:--"
             print(f"{msg}  ({pct}% | kalan ~{eta})", flush=True)
+
+
+def run_round1_ollama_ocr_stage(
+    docs: list[dict],
+    work_dir: Path,
+    ocr_model: str,
+    chat_url: str,
+    ocr_limit: int,
+    ocr_timeout: float,
+) -> tuple[list[dict], list[tuple[dict, str]]]:
+    """Run Round 1 OCR via a local Ollama OCR model (e.g. glm-ocr on Vulkan/ROCm/Metal)."""
+    print(f"Ollama OCR hazır ({ocr_model}, zaman aşımı={ocr_timeout:.1f}s/belge).", flush=True)
+    passed: list[dict] = []
+    skipped: list[tuple[dict, str]] = []
+    pbar = ProgressBar(len(docs), "Tur 1 OCR")
+    try:
+        for idx, doc in enumerate(docs, 1):
+            img_path = render_hires_for_doc(doc, work_dir, dpi=220)
+            b64 = _encode_image_b64(img_path, max_w=ocr_limit)
+            t0 = time.perf_counter()
+            try:
+                text = call_ollama_ocr(ocr_model, b64, chat_url, ocr_timeout)
+            except requests.exceptions.Timeout:
+                reason = f"OCR zaman aşımı (>{ocr_timeout:.1f}s)"
+                skipped.append((doc, reason))
+                pbar.log(f"[OCR {idx}/{len(docs)}] ATLANDI: {doc['label']} -> {reason}")
+                continue
+            except Exception as exc:
+                reason = f"Ollama OCR hatası ({type(exc).__name__})"
+                skipped.append((doc, reason))
+                pbar.log(f"[OCR {idx}/{len(docs)}] ATLANDI: {doc['label']} -> {reason}")
+                continue
+
+            dt = time.perf_counter() - t0
+            lines = [ln for ln in text.splitlines() if ln.strip()]
+            doc["ocr_text"] = text
+            doc["ocr_metrics"] = {
+                "boxes": len(lines),
+                "avg_conf": 0.95 if lines else 0.0,
+                "low_conf_ratio": 0.0 if lines else 1.0,
+                "summary_y_range": None,
+            }
+            doc["summary_y_range"] = None
+            if len(text) < 20 or not lines:
+                reason = "OCR boş/yetersiz metin döndürdü"
+                skipped.append((doc, reason))
+                pbar.log(f"[OCR {idx}/{len(docs)}] ATLANDI ({dt:.1f}s): {doc['label']} -> {reason}")
+                continue
+
+            passed.append(doc)
+            pbar.log(f"[OCR {idx}/{len(docs)}] OK ({dt:.1f}s) | {doc['label']} | satır={len(lines)}")
+    finally:
+        unload_ollama_model(ocr_model, chat_url)
+    return passed, skipped
 
 
 def run_round1_ocr_stage(
@@ -1652,19 +1971,39 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     p.add_argument("--init-config", metavar="PATH", help="Örnek firma hesap planı JSON dosyası oluştur ve çık")
     p.add_argument("--from-json", help="Kaydedilmiş JSON dosyasından doğrudan xlsx üret")
     p.add_argument("--save-json", help="Çıkarılan fiş detay JSON dosya yolu")
-    p.add_argument("--r1-model", default=ROUND1_MODEL, help=f"Tur 1 GPU LLM (varsayılan: {ROUND1_MODEL})")
+    p.add_argument(
+        "--r1-model",
+        default="auto",
+        help=f"Tur 1 LLM ('auto' ile en uygun kurulu model; yedek: {ROUND1_MODEL})",
+    )
     p.add_argument(
         "--r2-model",
-        default=ROUND2_VISION_MODEL,
-        help=f"Tur 2 GPU Vision LLM (varsayılan: {ROUND2_VISION_MODEL})",
+        default="auto",
+        help=f"Tur 2 Vision LLM ('auto' ile en uygun kurulu model; yedek: {ROUND2_VISION_MODEL})",
+    )
+    p.add_argument(
+        "--ocr-engine",
+        choices=OCR_ENGINE_CHOICES,
+        default="auto",
+        help="Tur 1 OCR motoru ('auto': CUDA varsa paddle, yoksa Ollama OCR veya vision)",
+    )
+    p.add_argument(
+        "--ocr-model",
+        default="auto",
+        help=f"Ollama OCR modeli ('auto' ile kurulu OCR modeli; yedek: {OLLAMA_OCR_DEFAULT_MODEL})",
+    )
+    p.add_argument(
+        "--list-models",
+        action="store_true",
+        help="Tespit edilen GPU belleğini, kurulu Ollama modellerini ve otomatik seçimi göster",
     )
     p.add_argument("--ollama-url", default=OLLAMA_CHAT_URL, help="Ollama API adresi")
     p.add_argument("--ocr-limit", type=int, default=1600, help="Tur 1 OCR max kenar piksel (varsayılan: 1600)")
     p.add_argument(
         "--ocr-timeout",
         type=float,
-        default=6.0,
-        help="Tur 1 GPU OCR belge zaman aşımı sn (varsayılan: 6.0)",
+        default=None,
+        help="Tur 1 OCR belge zaman aşımı sn (varsayılan: paddle=6.0, ollama-ocr=45.0)",
     )
     p.add_argument("--r1-llm-timeout", type=float, default=30.0, help="Tur 1 LLM zaman aşımı sn (varsayılan: 30)")
     p.add_argument("--r2-timeout", type=float, default=45.0, help="Tur 2 Vision belge zaman aşımı sn (varsayılan: 45)")
@@ -1689,9 +2028,62 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     p.add_argument("--no-advise", action="store_true", help="Sonunda AI olağandışı kalem danışma/düzeltme adımını atla")
     p.add_argument("--ocr-worker", action="store_true", help=argparse.SUPPRESS)
     args = p.parse_args(argv)
-    if not args.ocr_worker and not args.init_config and not args.from_json and not args.inputs:
+    if not args.ocr_worker and not args.init_config and not args.list_models and not args.from_json and not args.inputs:
         p.error("En az bir girdi (PDF, görsel, klasör veya .zip) ya da --from-json belirtin.")
     return args
+
+
+def _print_detected_models(selected: dict[str, object]) -> None:
+    mem = selected["gpu_mem_gb"]
+    mem_str = f"{mem:.1f} GiB" if isinstance(mem, float) else "bilinmiyor"
+    print(f"GPU bellek: {mem_str}")
+    print(f"Kurulu Ollama modelleri ({len(selected['installed_models'])}): {', '.join(selected['installed_models'])}")
+    print(f"Seçilen OCR motoru : {selected['ocr_engine']} (model: {selected['ocr_model']})")
+    print(f"Seçilen Tur 1 LLM  : {selected['r1_model']}")
+    print(f"Seçilen Tur 2 Vis  : {selected['r2_model']}")
+
+
+def _apply_runtime_selection(args: argparse.Namespace) -> dict[str, object]:
+    selected = select_runtime_models(
+        args.r1_model,
+        args.r2_model,
+        args.ocr_engine,
+        args.ocr_model,
+        args.ollama_url,
+    )
+    args.ocr_engine = str(selected["ocr_engine"])
+    args.ocr_model = str(selected["ocr_model"])
+    args.r1_model = str(selected["r1_model"])
+    args.r2_model = str(selected["r2_model"])
+    if args.ocr_timeout is None:
+        args.ocr_timeout = 45.0 if args.ocr_engine == "ollama-ocr" else 6.0
+    return selected
+
+
+def _run_round1_for_engine(
+    docs: list[dict],
+    work_dir: Path,
+    args: argparse.Namespace,
+) -> tuple[list[dict], list[tuple[dict, str]]]:
+    if args.ocr_engine == "paddle":
+        return run_round1_ocr_stage(
+            docs,
+            Path(__file__).resolve(),
+            args.ocr_limit,
+            args.ocr_timeout,
+            args.min_avg_conf,
+            args.max_low_conf_ratio,
+        )
+    if args.ocr_engine == "ollama-ocr":
+        return run_round1_ollama_ocr_stage(
+            docs,
+            work_dir,
+            args.ocr_model,
+            args.ollama_url,
+            args.ocr_limit,
+            args.ocr_timeout,
+        )
+    return [], [(doc, "OCR motoru yok — doğrudan Tur 2 Vision ile işleniyor") for doc in docs]
 
 
 def main(argv: list[str]) -> int:
@@ -1704,6 +2096,11 @@ def main(argv: list[str]) -> int:
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(json.dumps(DEFAULT_CONFIG, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         print(f"OK  Örnek şirket yapılandırması oluşturuldu: {target}")
+        return 0
+
+    selected = _apply_runtime_selection(args)
+    if args.list_models:
+        _print_detected_models(selected)
         return 0
 
     cfg = load_config(args.config)
@@ -1721,23 +2118,20 @@ def main(argv: list[str]) -> int:
             work_dir = Path(tmp)
             docs = collect_documents(input_paths, work_dir, dpi=80)
             t_r1 = time.perf_counter()
+            ocr_label = f"ollama:{args.ocr_model}" if args.ocr_engine == "ollama-ocr" else args.ocr_engine
             print(
-                f"Firma: {cfg['firma_adi']} | {len(docs)} belge | [TUR 1: GPU PP-OCRv6 -> {args.r1_model}]",
+                f"Firma: {cfg['firma_adi']} | {len(docs)} belge | "
+                f"[OCR: {ocr_label} -> Tur 1: {args.r1_model} -> Tur 2: {args.r2_model}]",
                 flush=True,
             )
 
-            # Ensure 100% clean VRAM before GPU PaddleOCR starts (previous Ollama sessions may still sit in VRAM)
+            # Ensure clean VRAM before Round 1 OCR starts (previous Ollama sessions may still be resident)
             unload_ollama_model(args.r1_model, args.ollama_url)
             unload_ollama_model(args.r2_model, args.ollama_url)
+            if args.ocr_engine == "ollama-ocr":
+                unload_ollama_model(args.ocr_model, args.ollama_url)
 
-            ocr_passed, skipped_ocr = run_round1_ocr_stage(
-                docs,
-                Path(__file__).resolve(),
-                args.ocr_limit,
-                args.ocr_timeout,
-                args.min_avg_conf,
-                args.max_low_conf_ratio,
-            )
+            ocr_passed, skipped_ocr = _run_round1_for_engine(docs, work_dir, args)
             hints_by_file = {
                 doc["label"]: build_item_hint(doc.get("ocr_text", "")) for doc in docs if doc.get("ocr_text")
             }
@@ -1752,7 +2146,7 @@ def main(argv: list[str]) -> int:
                 print("\n=== DÜŞÜK KALİTE / ATLANAN BELGELER (Personel Uyarı Listesi) ===")
                 for doc, reason in skipped_docs:
                     print(f"  ! {doc['label']}: {reason}")
-                if should_run_round2(skipped_docs, args):
+                if args.ocr_engine == "vision" or should_run_round2(skipped_docs, args):
                     recovered, manual_docs = run_round2_vision_stage(
                         skipped_docs, work_dir, vision_bottom_prompt, schema, valid_rates, args
                     )
