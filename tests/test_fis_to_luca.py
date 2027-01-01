@@ -386,8 +386,20 @@ def test_select_runtime_models_large_vulkan_pc(monkeypatch) -> None:
     sel = fl.select_runtime_models("auto", "auto", "auto", "auto", fl.OLLAMA_CHAT_URL)
     assert sel["ocr_engine"] == "ollama-ocr"
     assert sel["ocr_model"] == "glm-ocr:latest"
-    assert sel["r1_model"] == "qwen3:30b-a3b"
-    assert sel["r2_model"] == "gemma4:26b"
+    assert sel["r1_model"] == "gemma4:12b"
+    assert sel["r2_model"] == "gemma4:12b"
+
+    # Without gemma4:12b, lighter/faster UD-Q3_K_XL is preferred ahead of full 18 GB qwen3:30b-a3b
+    installed_no_g12 = [
+        {"name": "qwen3:30b-a3b"},
+        {"name": "qwen3:30b-a3b-instruct-ud-q3kxl"},
+        {"name": "gemma4:26b"},
+        {"name": "glm-ocr:latest"},
+    ]
+    monkeypatch.setattr(fl, "list_ollama_models", lambda _url: installed_no_g12)
+    sel2 = fl.select_runtime_models("auto", "auto", "auto", "auto", fl.OLLAMA_CHAT_URL)
+    assert sel2["r1_model"] == "qwen3:30b-a3b-instruct-ud-q3kxl"
+    assert sel2["r2_model"] == "gemma4:26b"
 
 
 def test_call_ollama_uses_stable_num_ctx_and_keep_alive(monkeypatch) -> None:
@@ -780,3 +792,69 @@ def test_unified_ram_safety_skips_oversized_models(monkeypatch) -> None:
     assert sel["r2_model"] == "gemma4:12b"
     assert sel["ocr_model"] == "glm-ocr:latest"
     assert sel["skipped_oversized"] == ["gemma4:26b", "qwen3:30b-a3b"]
+
+
+def test_read_amd_sysfs_memory_caps_gtt_with_ttm_pages_limit(tmp_path: Path, monkeypatch) -> None:
+    card_dev = tmp_path / "drm" / "card1" / "device"
+    card_dev.mkdir(parents=True)
+    gib = 1024**3
+    (card_dev / "mem_info_vram_total").write_text(str(6 * gib), encoding="utf-8")
+    (card_dev / "mem_info_gtt_total").write_text(str(20 * gib), encoding="utf-8")
+    ttm = tmp_path / "pages_limit"
+    ttm.write_text(str(3670016), encoding="utf-8")  # 14 GiB at 4096 B page size
+
+    monkeypatch.setattr(fl.os, "sysconf", lambda _name: 4096)
+    assert fl._read_amd_sysfs_memory_gb(tmp_path / "drm", ttm) == 20.0
+
+    # Without TTM limit file, falls back to raw VRAM + GTT sum
+    assert fl._read_amd_sysfs_memory_gb(tmp_path / "drm", tmp_path / "missing") == 26.0
+
+
+def test_vision_first_pipeline_falls_back_only_for_misses(tmp_path: Path, monkeypatch) -> None:
+    import argparse
+
+    docs = [
+        {"label": "ok.pdf", "source_file": tmp_path / "ok.pdf", "page_index": 0},
+        {"label": "miss.pdf", "source_file": tmp_path / "miss.pdf", "page_index": 0},
+        {"label": "bad.pdf", "source_file": tmp_path / "bad.pdf", "page_index": 0},
+    ]
+
+    def fake_vision(skipped_docs, *_args):
+        assert [d["label"] for d, _ in skipped_docs] == ["ok.pdf", "miss.pdf", "bad.pdf"]
+        return (
+            [{"_file": "ok.pdf", "gross_total": 100.0}],
+            [
+                {"file": "miss.pdf", "reason": "vision failed"},
+                {"file": "bad.pdf", "reason": "vision failed"},
+            ],
+        )
+
+    def fake_ocr(fallback_docs, *_args):
+        assert [d["label"] for d in fallback_docs] == ["miss.pdf", "bad.pdf"]
+        return (
+            [{"label": "miss.pdf", "ocr_text": "TOPLAM 200"}],
+            [({"label": "bad.pdf"}, "empty ocr")],
+        )
+
+    def fake_r1(ocr_passed, *_args):
+        assert [d["label"] for d in ocr_passed] == ["miss.pdf"]
+        return ([{"_file": "miss.pdf", "gross_total": 200.0}], [])
+
+    monkeypatch.setattr(fl, "run_round2_vision_stage", fake_vision)
+    monkeypatch.setattr(fl, "_run_round1_for_engine", fake_ocr)
+    monkeypatch.setattr(fl, "run_round1_llm_stage", fake_r1)
+    monkeypatch.setattr(fl, "unload_ollama_model", lambda *_args: None)
+
+    args = argparse.Namespace(
+        ocr_engine="ollama-ocr",
+        ocr_model="glm-ocr:latest",
+        r1_model="gemma4:12b",
+        r2_model="gemma4:12b",
+        ollama_url=fl.OLLAMA_CHAT_URL,
+        vision_first=True,
+    )
+    items, manual, hints = fl._run_vision_first_pipeline(docs, tmp_path, "OCR", "VIS", {}, {1, 10, 20}, args)
+    assert [it["_file"] for it in items] == ["ok.pdf", "miss.pdf"]
+    assert len(manual) == 1 and manual[0]["file"] == "bad.pdf"
+    assert "empty ocr" in manual[0]["reason"]
+    assert "miss.pdf" in hints
