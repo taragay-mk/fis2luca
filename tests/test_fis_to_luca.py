@@ -363,13 +363,15 @@ def test_select_runtime_models_large_vulkan_pc(monkeypatch) -> None:
     installed = [
         {"name": "qwen2.5:7b"},
         {"name": "gemma4:12b"},
+        {"name": "gemma4:26b"},
+        {"name": "qwen3:30b-a3b"},
         {"name": "qwen3.5:9b"},
-        {"name": "qwen2.5-coder:14b"},
         {"name": "qwen3-vl:8b"},
         {"name": "glm-ocr:latest"},
         {"name": "gpt-oss:20b"},
     ]
     caps = {
+        "gemma4:26b": {"completion", "vision"},
         "qwen3-vl:8b": {"completion", "vision"},
         "qwen3.5:9b": {"completion", "vision", "thinking"},
         "gemma4:12b": {"completion", "vision"},
@@ -384,8 +386,47 @@ def test_select_runtime_models_large_vulkan_pc(monkeypatch) -> None:
     sel = fl.select_runtime_models("auto", "auto", "auto", "auto", fl.OLLAMA_CHAT_URL)
     assert sel["ocr_engine"] == "ollama-ocr"
     assert sel["ocr_model"] == "glm-ocr:latest"
-    assert sel["r1_model"] == "gemma4:12b"
-    assert sel["r2_model"] == "qwen3-vl:8b"
+    assert sel["r1_model"] == "qwen3:30b-a3b"
+    assert sel["r2_model"] == "gemma4:26b"
+
+
+def test_call_ollama_uses_stable_num_ctx_and_keep_alive(monkeypatch) -> None:
+    captured_payloads: list[dict] = []
+
+    class FakeResp:
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return {"message": {"content": '{"gross_total": 100.0}'}}
+
+    class FakeSession:
+        def post(self, _url: str, json: dict, timeout: float) -> FakeResp:
+            captured_payloads.append(json)
+            return FakeResp()
+
+    monkeypatch.setattr(fl, "_get_http_session", lambda: FakeSession())
+    fl.call_ollama("qwen3:30b-a3b", "short", False, fl.OLLAMA_CHAT_URL, 30.0, {})
+    fl.call_ollama("qwen3:30b-a3b", "x" * 3000, False, fl.OLLAMA_CHAT_URL, 30.0, {})
+    assert [p["options"]["num_ctx"] for p in captured_payloads] == [fl.DEFAULT_NUM_CTX, fl.DEFAULT_NUM_CTX]
+    assert [p["keep_alive"] for p in captured_payloads] == [fl.DEFAULT_KEEP_ALIVE, fl.DEFAULT_KEEP_ALIVE]
+
+
+def test_ollama_ocr_reuses_img_r1(tmp_path: Path, monkeypatch) -> None:
+    img = tmp_path / "already_rendered.png"
+    Image.new("RGB", (100, 120), color="white").save(img)
+    doc = {"label": "doc.pdf", "source_file": tmp_path / "doc.pdf", "page_index": 0, "img_r1": img}
+
+    def fail_render(*_args, **_kwargs):
+        raise AssertionError("render_hires_for_doc should not be called when img_r1 exists")
+
+    monkeypatch.setattr(fl, "render_hires_for_doc", fail_render)
+    monkeypatch.setattr(fl, "call_ollama_ocr", lambda *_args: "YATIK DONER\nTOPKDV *31,91\nTOPLAM *351,00")
+    monkeypatch.setattr(fl, "unload_ollama_model", lambda *_args: None)
+
+    passed, skipped = fl.run_round1_ollama_ocr_stage([doc], tmp_path, "glm-ocr:latest", fl.OLLAMA_CHAT_URL, 1600, 30.0)
+    assert [d["label"] for d in passed] == ["doc.pdf"]
+    assert skipped == []
 
 
 def test_select_runtime_models_small_cuda_pc(monkeypatch) -> None:

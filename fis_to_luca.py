@@ -66,15 +66,18 @@ ROUND1_MODEL = "gemma4:e4b"
 ROUND2_VISION_MODEL = "qwen3.5-9b-uncensored:latest"
 OLLAMA_OCR_DEFAULT_MODEL = "glm-ocr"
 OLLAMA_OCR_PROMPT = "Text Recognition:"
+DEFAULT_NUM_CTX = 8192
+DEFAULT_KEEP_ALIVE = "10m"
 OCR_ENGINE_CHOICES = ("auto", "paddle", "ollama-ocr", "vision")
 SMALL_VRAM_CUTOFF_GB = 10.0
 ROUND1_MODEL_PREFERENCES_LARGE = (
+    "qwen3:30b-a3b",
+    "gemma4:26b",
     "gemma4:12b",
     "qwen3.5:9b",
     "gemma4:e4b",
     "qwen2.5:7b",
     "gpt-oss:20b",
-    "qwen2.5-coder:14b",
 )
 ROUND1_MODEL_PREFERENCES_SMALL = (
     "gemma4:e4b",
@@ -83,6 +86,7 @@ ROUND1_MODEL_PREFERENCES_SMALL = (
     "gemma4:12b",
 )
 ROUND2_VISION_PREFERENCES = (
+    "gemma4:26b",
     "qwen3-vl:8b",
     "qwen3.5:9b",
     "qwen3.5-9b-uncensored:latest",
@@ -90,6 +94,16 @@ ROUND2_VISION_PREFERENCES = (
     "gemma4:e4b",
 )
 OLLAMA_OCR_PREFERENCES = ("glm-ocr", "glm-ocr:latest")
+_HTTP_SESSION: requests.Session | None = None
+
+
+def _get_http_session() -> requests.Session:
+    """Reuse a persistent requests.Session for HTTP keep-alive against local Ollama."""
+    global _HTTP_SESSION
+    if _HTTP_SESSION is None:
+        _HTTP_SESSION = requests.Session()
+    return _HTTP_SESSION
+
 
 COLS = [
     "Fiş No",
@@ -869,10 +883,22 @@ def list_ollama_models(chat_url: str, timeout: float = 5.0) -> list[dict]:
     """Query Ollama /api/tags and return installed model descriptors."""
     url = f"{_ollama_base_url(chat_url)}/api/tags"
     try:
-        resp = requests.get(url, timeout=timeout)
+        resp = _get_http_session().get(url, timeout=timeout)
         resp.raise_for_status()
         models = resp.json().get("models") or []
         return [m for m in models if isinstance(m, dict) and m.get("name")]
+    except Exception:
+        return []
+
+
+def list_loaded_ollama_models(chat_url: str, timeout: float = 5.0) -> list[str]:
+    """Query Ollama /api/ps and return names of models currently resident in memory."""
+    url = f"{_ollama_base_url(chat_url)}/api/ps"
+    try:
+        resp = _get_http_session().get(url, timeout=timeout)
+        resp.raise_for_status()
+        models = resp.json().get("models") or []
+        return [str(m["name"]) for m in models if isinstance(m, dict) and m.get("name")]
     except Exception:
         return []
 
@@ -881,7 +907,7 @@ def get_ollama_model_capabilities(model: str, chat_url: str, timeout: float = 5.
     """Query Ollama /api/show for a model's declared capabilities (e.g. vision, tools)."""
     url = f"{_ollama_base_url(chat_url)}/api/show"
     try:
-        resp = requests.post(url, json={"model": model}, timeout=timeout)
+        resp = _get_http_session().post(url, json={"model": model}, timeout=timeout)
         resp.raise_for_status()
         caps = resp.json().get("capabilities") or []
         return {str(c).lower() for c in caps}
@@ -1001,15 +1027,22 @@ def _encode_image_b64(img_path: Path, max_w: int = 1600, enhance: bool = False) 
         return base64.b64encode(buf.getvalue()).decode("ascii")
 
 
-def call_ollama_ocr(model: str, img_b64: str, url: str, timeout_sec: float) -> str:
+def call_ollama_ocr(
+    model: str,
+    img_b64: str,
+    url: str,
+    timeout_sec: float,
+    num_ctx: int = DEFAULT_NUM_CTX,
+) -> str:
     """Run OCR on a single image via an Ollama OCR model (e.g. glm-ocr)."""
     payload: dict = {
         "model": model,
         "messages": [{"role": "user", "content": OLLAMA_OCR_PROMPT, "images": [img_b64]}],
         "stream": False,
-        "options": {"temperature": 0, "num_ctx": 8192},
+        "keep_alive": DEFAULT_KEEP_ALIVE,
+        "options": {"temperature": 0, "num_ctx": num_ctx},
     }
-    resp = requests.post(url, json=payload, timeout=timeout_sec)
+    resp = _get_http_session().post(url, json=payload, timeout=timeout_sec)
     resp.raise_for_status()
     return str(resp.json().get("message", {}).get("content", "")).strip()
 
@@ -1017,7 +1050,7 @@ def call_ollama_ocr(model: str, img_b64: str, url: str, timeout_sec: float) -> s
 def unload_ollama_model(model: str, url: str) -> None:
     """Release an Ollama model from VRAM before loading another model."""
     with contextlib.suppress(Exception):
-        requests.post(url, json={"model": model, "messages": [], "keep_alive": 0}, timeout=10)
+        _get_http_session().post(url, json={"model": model, "messages": [], "keep_alive": 0}, timeout=10)
 
 
 def call_ollama(
@@ -1028,22 +1061,23 @@ def call_ollama(
     timeout_sec: float,
     schema: dict,
     image_b64: str | None = None,
+    num_ctx: int = DEFAULT_NUM_CTX,
 ) -> dict:
-    """Invoke Ollama chat API and extract JSON payload."""
+    """Invoke Ollama chat API with a stable num_ctx to avoid model reloads and preserve KV prefix cache."""
     msg: dict = {"role": "user", "content": prompt}
     if image_b64 is not None:
         msg["images"] = [image_b64]
-    num_ctx = 8192 if (think or len(prompt) > 2200) else 4096
     payload: dict = {
         "model": model,
         "messages": [msg],
         "stream": False,
         "think": think,
+        "keep_alive": DEFAULT_KEEP_ALIVE,
         "options": {"temperature": 0, "num_ctx": num_ctx},
     }
     if not think:
         payload["format"] = schema
-    resp = requests.post(url, json=payload, timeout=timeout_sec)
+    resp = _get_http_session().post(url, json=payload, timeout=timeout_sec)
     resp.raise_for_status()
     raw = re.sub(r"<think>.*?</think>", "", resp.json()["message"].get("content", ""), flags=re.DOTALL).strip()
     m = re.search(r"\{.*\}", raw, flags=re.DOTALL)
@@ -1557,7 +1591,12 @@ def run_round1_ollama_ocr_stage(
     pbar = ProgressBar(len(docs), "Tur 1 OCR")
     try:
         for idx, doc in enumerate(docs, 1):
-            img_path = render_hires_for_doc(doc, work_dir, dpi=220)
+            img_r1 = doc.get("img_r1")
+            img_path = (
+                img_r1
+                if (isinstance(img_r1, Path) and img_r1.is_file())
+                else render_hires_for_doc(doc, work_dir, dpi=220)
+            )
             b64 = _encode_image_b64(img_path, max_w=ocr_limit)
             t0 = time.perf_counter()
             try:
@@ -2326,11 +2365,11 @@ def main(argv: list[str]) -> int:
                 flush=True,
             )
 
-            # Ensure clean VRAM before Round 1 OCR starts (previous Ollama sessions may still be resident)
-            unload_ollama_model(args.r1_model, args.ollama_url)
-            unload_ollama_model(args.r2_model, args.ollama_url)
-            if args.ocr_engine == "ollama-ocr":
-                unload_ollama_model(args.ocr_model, args.ollama_url)
+            # Release only resident Ollama models that aren't about to be used (avoids wasted reloads)
+            keep_model = args.ocr_model if args.ocr_engine == "ollama-ocr" else ""
+            for loaded in list_loaded_ollama_models(args.ollama_url):
+                if loaded != keep_model:
+                    unload_ollama_model(loaded, args.ollama_url)
 
             ocr_passed, skipped_ocr = _run_round1_for_engine(docs, work_dir, args)
             hints_by_file = {
