@@ -108,7 +108,7 @@ def test_build_luca_rows_knv_770_and_ea_tagging() -> None:
     assert {r["Belge Türü"] for r in records} == {"MF"}
 
     hotel_rows = [r for r in records if r["Hesap Kodu"] == "770.02.0019"]
-    assert [r["Borç"] for r in hotel_rows] == [5405.41, 54.05]
+    assert [r["Borç"] for r in hotel_rows] == [Decimal("5405.41"), Decimal("54.05")]
     assert [r["Detay Açıklama"] for r in hotel_rows] == [
         "Seyahat ve konaklama giderleri",
         "Konaklama vergisi giderleri",
@@ -357,3 +357,294 @@ def test_deduplicate_items_and_progress_bar() -> None:
     pbar = fl.ProgressBar(2, "Test")
     pbar.log("[TEST 1/2] OK")
     assert pbar.done == 1
+
+
+def test_select_runtime_models_large_vulkan_pc(monkeypatch) -> None:
+    installed = [
+        {"name": "qwen2.5:7b"},
+        {"name": "gemma4:12b"},
+        {"name": "qwen3.5:9b"},
+        {"name": "qwen2.5-coder:14b"},
+        {"name": "qwen3-vl:8b"},
+        {"name": "glm-ocr:latest"},
+        {"name": "gpt-oss:20b"},
+    ]
+    caps = {
+        "qwen3-vl:8b": {"completion", "vision"},
+        "qwen3.5:9b": {"completion", "vision", "thinking"},
+        "gemma4:12b": {"completion", "vision"},
+        "glm-ocr:latest": {"completion", "vision"},
+        "qwen2.5:7b": {"completion"},
+    }
+    monkeypatch.setattr(fl, "list_ollama_models", lambda _url: installed)
+    monkeypatch.setattr(fl, "get_ollama_model_capabilities", lambda m, _url: caps.get(m, set()))
+    monkeypatch.setattr(fl, "detect_local_gpu_memory_gb", lambda: 26.0)
+    monkeypatch.setattr(fl, "is_paddle_cuda_available", lambda: False)
+
+    sel = fl.select_runtime_models("auto", "auto", "auto", "auto", fl.OLLAMA_CHAT_URL)
+    assert sel["ocr_engine"] == "ollama-ocr"
+    assert sel["ocr_model"] == "glm-ocr:latest"
+    assert sel["r1_model"] == "gemma4:12b"
+    assert sel["r2_model"] == "qwen3-vl:8b"
+
+
+def test_select_runtime_models_small_cuda_pc(monkeypatch) -> None:
+    installed = [
+        {"name": "gemma4:e4b"},
+        {"name": "qwen3.5-9b-uncensored:latest"},
+    ]
+    caps = {
+        "gemma4:e4b": {"completion", "vision"},
+        "qwen3.5-9b-uncensored:latest": {"completion", "vision"},
+    }
+    monkeypatch.setattr(fl, "list_ollama_models", lambda _url: installed)
+    monkeypatch.setattr(fl, "get_ollama_model_capabilities", lambda m, _url: caps.get(m, set()))
+    monkeypatch.setattr(fl, "detect_local_gpu_memory_gb", lambda: 6.0)
+    monkeypatch.setattr(fl, "is_paddle_cuda_available", lambda: True)
+
+    sel = fl.select_runtime_models("auto", "auto", "auto", "auto", fl.OLLAMA_CHAT_URL)
+    assert sel["ocr_engine"] == "paddle"
+    assert sel["r1_model"] == "gemma4:e4b"
+    assert sel["r2_model"] == "qwen3.5-9b-uncensored:latest"
+
+
+def test_select_runtime_models_vision_fallback_and_overrides(monkeypatch) -> None:
+    installed = [{"name": "custom-vl:latest"}, {"name": "qwen2.5:7b"}]
+    caps = {"custom-vl:latest": {"completion", "vision"}, "qwen2.5:7b": {"completion"}}
+    monkeypatch.setattr(fl, "list_ollama_models", lambda _url: installed)
+    monkeypatch.setattr(fl, "get_ollama_model_capabilities", lambda m, _url: caps.get(m, set()))
+    monkeypatch.setattr(fl, "detect_local_gpu_memory_gb", lambda: 16.0)
+    monkeypatch.setattr(fl, "is_paddle_cuda_available", lambda: False)
+
+    sel = fl.select_runtime_models("auto", "auto", "auto", "auto", fl.OLLAMA_CHAT_URL)
+    assert sel["ocr_engine"] == "vision"
+    assert sel["r1_model"] == "qwen2.5:7b"
+    assert sel["r2_model"] == "custom-vl:latest"
+
+    ovr = fl.select_runtime_models("my-r1", "my-r2", "paddle", "my-ocr", fl.OLLAMA_CHAT_URL)
+    assert (ovr["ocr_engine"], ovr["ocr_model"], ovr["r1_model"], ovr["r2_model"]) == (
+        "paddle",
+        "my-ocr",
+        "my-r1",
+        "my-r2",
+    )
+
+
+def test_select_runtime_models_ollama_unreachable(monkeypatch) -> None:
+    monkeypatch.setattr(fl, "list_ollama_models", lambda _url: [])
+    monkeypatch.setattr(fl, "detect_local_gpu_memory_gb", lambda: None)
+    monkeypatch.setattr(fl, "is_paddle_cuda_available", lambda: False)
+
+    sel = fl.select_runtime_models("auto", "auto", "auto", "auto", fl.OLLAMA_CHAT_URL)
+    assert sel["ocr_engine"] == "vision"
+    assert sel["r1_model"] == fl.ROUND1_MODEL
+    assert sel["r2_model"] == fl.ROUND2_VISION_MODEL
+
+
+def test_ollama_ocr_stage_passes_and_skips(tmp_path: Path, monkeypatch) -> None:
+    img_ok = tmp_path / "ok.png"
+    img_bad = tmp_path / "bad.png"
+    Image.new("RGB", (100, 120), color="white").save(img_ok)
+    Image.new("RGB", (100, 120), color="white").save(img_bad)
+
+    docs = [
+        {"label": "ok.png", "source_file": img_ok, "page_index": 0, "img_r1": img_ok},
+        {"label": "bad.png", "source_file": img_bad, "page_index": 0, "img_r1": img_bad},
+    ]
+
+    def fake_ocr(_model: str, _b64: str, _url: str, _timeout: float) -> str:
+        fake_ocr.calls += 1
+        if fake_ocr.calls == 1:
+            return "YATIK DONER\nTOPKDV *31,91\nTOPLAM *351,00"
+        return ""
+
+    fake_ocr.calls = 0
+    unloaded: list[str] = []
+    monkeypatch.setattr(fl, "call_ollama_ocr", fake_ocr)
+    monkeypatch.setattr(fl, "unload_ollama_model", lambda m, _u: unloaded.append(m))
+
+    passed, skipped = fl.run_round1_ollama_ocr_stage(docs, tmp_path, "glm-ocr:latest", fl.OLLAMA_CHAT_URL, 1600, 30.0)
+    assert [d["label"] for d in passed] == ["ok.png"]
+    assert [d["label"] for d, _ in skipped] == ["bad.png"]
+    assert unloaded == ["glm-ocr:latest"]
+
+
+def test_ollama_base_url_and_match_helpers() -> None:
+    assert fl._ollama_base_url("http://127.0.0.1:11434/api/chat") == "http://127.0.0.1:11434"
+    assert fl._ollama_base_url("http://localhost:11434/") == "http://localhost:11434"
+    assert fl._match_installed_model("glm-ocr", ["glm-ocr:latest"]) == "glm-ocr:latest"
+    assert fl._match_installed_model("glm-ocr:latest", ["glm-ocr"]) == "glm-ocr"
+    assert fl._match_installed_model("missing", ["glm-ocr:latest"]) is None
+
+
+def test_round2_vision_full_image_and_prompt_without_ocr(tmp_path: Path, monkeypatch) -> None:
+    import argparse
+
+    img = tmp_path / "tall.png"
+    Image.new("RGB", (200, 600), color="white").save(img)
+    doc = {"label": "tall.png", "source_file": img, "page_index": 0, "img_r1": img}
+
+    captured: dict[str, object] = {}
+
+    def fake_crop(_path: Path, y_range=None, max_w: int = 1200, enhance: bool = False) -> str:
+        captured["y_range"] = y_range
+        return "ZmFrZQ=="
+
+    def fake_ollama(_model, prompt, _think, _url, _timeout, _schema, image_b64=None) -> dict:
+        captured["prompt"] = prompt
+        return {
+            "merchant": "TEST KAFE",
+            "date": "01.01.2027",
+            "fis_no": "0001",
+            "is_e_arsiv": False,
+            "category": "yemek_ikram",
+            "gross_total": 110.0,
+            "kdv_total": 10.0,
+            "konaklama_vergisi": 0.0,
+            "kdv_breakdown": [{"rate": 10, "kdv": 10.0, "gross": 110.0}],
+        }
+
+    monkeypatch.setattr(fl, "crop_summary_b64", fake_crop)
+    monkeypatch.setattr(fl, "call_ollama", fake_ollama)
+    monkeypatch.setattr(fl, "unload_ollama_model", lambda _m, _u: None)
+
+    args = argparse.Namespace(
+        r1_model="gemma4:12b",
+        r2_model="qwen3-vl:8b",
+        ollama_url=fl.OLLAMA_CHAT_URL,
+        r2_timeout=45.0,
+        include_flagged=False,
+    )
+    recovered, manual = fl.run_round2_vision_stage([(doc, "no ocr")], tmp_path, "BASE", {}, {1, 10, 20}, args)
+    assert len(recovered) == 1 and not manual
+    assert captured["y_range"] is None
+    assert "Tur 1 OCR metni yok" in str(captured["prompt"])
+
+
+def test_validate_slip_rejects_bad_knv_and_malformed_numbers() -> None:
+    valid_rates = {1, 10, 20}
+    neg_knv = {
+        "gross_total": 100.0,
+        "kdv_total": 10.0,
+        "konaklama_vergisi": -5.0,
+        "kdv_breakdown": [{"rate": 10, "kdv": 10.0, "gross": 105.0}],
+    }
+    assert "knv_aralik_disi" in fl.validate_slip(neg_knv, valid_rates)
+
+    huge_knv = {
+        "gross_total": 100.0,
+        "kdv_total": 20.0,
+        "konaklama_vergisi": 85.0,
+        "kdv_breakdown": [{"rate": 20, "kdv": 20.0, "gross": 15.0}],
+    }
+    assert "knv_aralik_disi" in fl.validate_slip(huge_knv, valid_rates)
+
+    nan_gross = {
+        "gross_total": "NaN",
+        "kdv_total": 10.0,
+        "konaklama_vergisi": 0.0,
+        "kdv_breakdown": [{"rate": 10, "kdv": 10.0, "gross": 100.0}],
+    }
+    assert fl.validate_slip(nan_gross, valid_rates) == ["gecersiz_tutar"]
+
+    bad_bd = {
+        "gross_total": 110.0,
+        "kdv_total": 10.0,
+        "konaklama_vergisi": 0.0,
+        "kdv_breakdown": [{"rate": "abc", "kdv": 10.0}],
+    }
+    assert "gecersiz_dagilim" in fl.validate_slip(bad_bd, valid_rates)
+
+
+def test_resolve_period_dates_rules() -> None:
+    assert fl.resolve_period_dates([{"date": "04.12.2026"}], None, None) == ("2026/12/0001", "15.12.2026")
+    assert fl.resolve_period_dates([{"date": "10.02.2028"}], None, None) == ("2028/02/0001", "29.02.2028")
+    assert fl.resolve_period_dates([{"date": "15/01/2027"}], None, None) == ("2027/01/0001", "31.01.2027")
+
+
+def test_duplicate_keys_skip_empty_fis_no_and_normalize_dates() -> None:
+    items = [
+        {"_file": "empty1.pdf", "fis_no": "", "date": "12.10.2026", "gross_total": 100.0},
+        {"_file": "empty2.pdf", "fis_no": "", "date": "12.10.2026", "gross_total": 100.0},
+        {"_file": "dup1.pdf", "fis_no": "0010", "date": "04/12/2026", "gross_total": 250.0},
+        {"_file": "dup2.pdf", "fis_no": "0010", "date": "04.12.2026", "gross_total": 250.0},
+    ]
+    assert fl.check_duplicates(items) == [("dup2.pdf", "dup1.pdf")]
+    unique, dropped = fl.deduplicate_items(items)
+    assert [u["_file"] for u in unique] == ["empty1.pdf", "empty2.pdf", "dup1.pdf"]
+    assert [d["file"] for d in dropped] == ["dup2.pdf"]
+
+
+def test_build_luca_rows_rejects_undefined_kdv_and_missing_knv_category() -> None:
+    import pytest
+
+    cfg = fl.load_config(None)
+    bad_kdv_item = [
+        {
+            "_file": "weird.pdf",
+            "category": "yemek_ikram",
+            "gross_total": 108.0,
+            "kdv_total": 8.0,
+            "konaklama_vergisi": 0.0,
+            "kdv_breakdown": [{"rate": 8, "kdv": 8.0, "gross": 108.0}],
+        }
+    ]
+    with pytest.raises(SystemExit, match="Tanımsız KDV oranı"):
+        fl.build_luca_rows(bad_kdv_item, cfg)
+
+    cfg_no_knv = fl.load_config(None)
+    cfg_no_knv["kategoriler"].pop("konaklama")
+    knv_item = [
+        {
+            "_file": "hotel.pdf",
+            "category": "yemek_ikram",
+            "gross_total": 111.0,
+            "kdv_total": 10.0,
+            "konaklama_vergisi": 1.0,
+            "kdv_breakdown": [{"rate": 10, "kdv": 10.0, "gross": 110.0}],
+        }
+    ]
+    with pytest.raises(SystemExit, match="knv_kategori"):
+        fl.build_luca_rows(knv_item, cfg_no_knv)
+
+
+def test_apply_corrections_dedupes_excludes_and_remaps_notes() -> None:
+    cfg = fl.load_config(None)
+    items = [
+        {"_file": "a.pdf", "category": "yemek_ikram"},
+        {"_file": "b.pdf", "category": "yemek_ikram"},
+        {"_file": "c.pdf", "category": "yemek_ikram"},
+    ]
+    updates = [
+        {"index": 2, "action": "exclude", "category": ""},
+        {"index": 2, "action": "exclude", "category": ""},
+    ]
+    new_items, manual, logs = fl.apply_corrections(updates, items, [], cfg)
+    assert [i["_file"] for i in new_items] == ["a.pdf", "c.pdf"]
+    assert len(manual) == 1
+    assert len(logs) == 1
+
+    notes = [{"index": 2, "reason": "drop"}, {"index": 3, "reason": "check c"}]
+    remapped = fl._remap_notes_after_exclude(notes, ["a.pdf", "b.pdf", "c.pdf"], ["a.pdf", "c.pdf"])
+    assert remapped == [{"index": 2, "reason": "check c"}]
+
+
+def test_load_config_validation_and_safe_xlsx_and_zip(tmp_path: Path) -> None:
+    import pytest
+
+    bad_cfg = tmp_path / "bad.json"
+    bad_cfg.write_text(json.dumps({"kategoriler": {}}), encoding="utf-8")
+    with pytest.raises(SystemExit, match="kategoriler"):
+        fl.load_config(str(bad_cfg))
+
+    assert fl._safe_xlsx_value(Decimal("12.34")) == 12.34
+    assert fl._safe_xlsx_value("=SUM(A1:A2)") == "'=SUM(A1:A2)"
+    assert fl._safe_xlsx_value("Normal") == "Normal"
+
+    sidecar = tmp_path / "sidecar.json"
+    fl._write_sidecar_json(sidecar, [{"_file": "a.pdf"}], [])
+    assert json.loads(sidecar.read_text(encoding="utf-8")) == {"items": [{"_file": "a.pdf"}], "manual_required": []}
+
+    corrupt = tmp_path / "bad.zip"
+    corrupt.write_bytes(b"not a zip")
+    assert fl._expand_input_files([corrupt], tmp_path / "work") == []
