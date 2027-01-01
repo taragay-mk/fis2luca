@@ -14,15 +14,14 @@
 # extra-index-url = ["https://www.paddlepaddle.org.cn/packages/stable/cu130/"]
 # ///
 """
-fis_to_luca.py — Luca "Fiş Aktarım Şablon" Özet Masraf Beyanı Üretici (v1.7)
+fis_to_luca.py — Luca "Fiş Aktarım Şablon" Özet Masraf Beyanı Üretici (v1.8)
 
-İki turlu (2-round) GPU-only triyaj mimarisi:
-  Tur 1 (Hedef ≤ 60s): pypdfium2 -> PP-OCRv6 (GPU, 3.5s/belge zaman aşımı + kalite eşiği) ->
-                       VRAM serbest -> Ollama gemma4:e4b (GPU metin, ~1.6s/belge).
-                       Yavaş/düşük kaliteli belgeler kesilip atlanır (personel uyarı listesi).
-  Tur 2 (Hedef ≤ 45s/belge): Kullanıcı onayıyla atlanan belgelerin alt KDV özet
-                       bölgesi 200 DPI + kontrast artırma ile kırpılıp qwen3.5-9b
-                       Vision (GPU) ile okunur; başarısız/yavaş olursa manuel listeye ayrılır.
+İki turlu (2-round) GPU-first triyaj mimarisi:
+  Tur 1: pypdfium2 -> OCR (CUDA varsa PP-OCRv6, yoksa Ollama OCR/glm-ocr veya doğrudan Vision) ->
+         VRAM serbest -> Ollama (kurulu modeller arasından otomatik seçim).
+         Yavaş/düşük kaliteli belgeler kesilip atlanır (personel uyarı listesi).
+  Tur 2: Kullanıcı onayıyla atlanan belgeler yüksek çözünürlüklü kırpım (OCR metni yoksa tüm fiş)
+         ile kurulu en uygun Vision LLM'e verilir; başarısız/yavaş olursa manuel listeye ayrılır.
 
 Çoklu şirket & hesap planı desteği:
 - `--config firma.json` ile farklı şirketler için gider hesapları, KDV hesapları,
@@ -50,9 +49,9 @@ import threading
 import time
 import unicodedata
 import zipfile
-from collections import defaultdict
+from collections import defaultdict, deque
 from datetime import date
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from pathlib import Path
 
 os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")
@@ -156,6 +155,8 @@ DEFAULT_CONFIG: dict = {
 }
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
+MAX_ZIP_ENTRIES = 2000
+MAX_ZIP_TOTAL_BYTES = 512 * 1024 * 1024
 SUMMARY_KEYWORDS = ("toplam", "topkd", "topkdv", "topknv", "genel top", "kdv tutar", "matrah")
 TABLE_KEYWORDS = ("matrah", "kdv tutar", "kdv %")
 OCR_RATE_MAP: dict[str, int] = {
@@ -166,6 +167,7 @@ OCR_RATE_MAP: dict[str, int] = {
     "801": 1,
     "901": 1,
     "201": 1,
+    "x01": 1,
     "81": 1,
     "91": 1,
     "810": 10,
@@ -175,12 +177,26 @@ OCR_RATE_MAP: dict[str, int] = {
     "820": 20,
     "920": 20,
     "220": 20,
+    "x20": 20,
 }
 
 
 def dec(v: object) -> Decimal:
     """Round any numeric input to 2 decimal places using HALF_UP."""
     return Decimal(str(v)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+
+def _safe_dec(v: object) -> Decimal | None:
+    """Parse finite numeric input into quantized Decimal, returning None if invalid."""
+    if v is None or isinstance(v, bool):
+        return None
+    try:
+        d = Decimal(str(v))
+        if not d.is_finite():
+            return None
+        return d.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    except (InvalidOperation, ValueError, TypeError):
+        return None
 
 
 def normalize_ascii(text: str) -> str:
@@ -203,12 +219,39 @@ def detect_okc_text(ocr_text: str) -> bool:
     return bool(re.search(r"\b(?:ek[uü]+|fku)\s*no\b|\bz\s*no\b", norm))
 
 
+def _validate_config(cfg: dict) -> None:
+    """Validate required company configuration keys and non-empty account tables."""
+    karsi = cfg.get("karsi_hesap")
+    if not isinstance(karsi, str) or not karsi.strip():
+        raise SystemExit("Yapılandırma hatası: 'karsi_hesap' boş olamaz.")
+
+    cats = cfg.get("kategoriler")
+    if not isinstance(cats, dict) or not cats:
+        raise SystemExit("Yapılandırma hatası: 'kategoriler' boş olmayan bir nesne olmalıdır.")
+    for key, info in cats.items():
+        if not isinstance(info, dict) or not str(info.get("hesap", "")).strip() or not info.get("aciklama"):
+            raise SystemExit(f"Yapılandırma hatası: kategori '{key}' için 'hesap' ve 'aciklama' zorunludur.")
+
+    kdv_cfg = cfg.get("kdv_hesaplari")
+    if not isinstance(kdv_cfg, dict) or not kdv_cfg:
+        raise SystemExit("Yapılandırma hatası: 'kdv_hesaplari' boş olmayan bir nesne olmalıdır.")
+    for r_key, info in kdv_cfg.items():
+        try:
+            int(r_key)
+        except ValueError as exc:
+            raise SystemExit(f"Yapılandırma hatası: geçersiz KDV oranı anahtarı '{r_key}'.") from exc
+        if not isinstance(info, dict) or not str(info.get("hesap", "")).strip() or not info.get("aciklama"):
+            raise SystemExit(f"Yapılandırma hatası: KDV %{r_key} için 'hesap' ve 'aciklama' zorunludur.")
+
+
 def load_config(config_path: str | None) -> dict:
     """Load company account configuration merged on top of DEFAULT_CONFIG."""
     cfg = copy.deepcopy(DEFAULT_CONFIG)
     if not config_path:
         return cfg
     user_cfg = json.loads(Path(config_path).expanduser().read_text(encoding="utf-8"))
+    if not isinstance(user_cfg, dict):
+        raise SystemExit("Yapılandırma hatası: JSON kökü bir nesne olmalıdır.")
     for key in (
         "firma_adi",
         "fis_aciklama",
@@ -225,7 +268,10 @@ def load_config(config_path: str | None) -> dict:
     if "kategoriler" in user_cfg:
         cfg["kategoriler"] = user_cfg["kategoriler"]
     if "kdv_hesaplari" in user_cfg:
+        if not isinstance(user_cfg["kdv_hesaplari"], dict):
+            raise SystemExit("Yapılandırma hatası: 'kdv_hesaplari' bir nesne olmalıdır.")
         cfg["kdv_hesaplari"] = {str(k): v for k, v in user_cfg["kdv_hesaplari"].items()}
+    _validate_config(cfg)
     return cfg
 
 
@@ -483,7 +529,7 @@ class OcrProcessPool:
             bufsize=1,
         )
         self.line_queue = queue.Queue()
-        err_lines: list[str] = []
+        err_lines: deque[str] = deque(maxlen=30)
 
         def read_out() -> None:
             assert self.proc and self.proc.stdout
@@ -494,8 +540,7 @@ class OcrProcessPool:
         def read_err() -> None:
             assert self.proc and self.proc.stderr
             for ln in self.proc.stderr:
-                if len(err_lines) < 30:
-                    err_lines.append(ln.rstrip())
+                err_lines.append(ln.rstrip())
 
         threading.Thread(target=read_out, daemon=True).start()
         threading.Thread(target=read_err, daemon=True).start()
@@ -506,7 +551,7 @@ class OcrProcessPool:
             except queue.Empty as exc:
                 raise SystemExit("GPU PaddleOCR worker başlatılamadı (zaman aşımı).") from exc
             if msg is None:
-                raise SystemExit("GPU PaddleOCR worker sonlandı:\n" + "\n".join(err_lines[-10:]))
+                raise SystemExit("GPU PaddleOCR worker sonlandı:\n" + "\n".join(list(err_lines)[-10:]))
             if msg.startswith("{") and '"ready"' in msg:
                 self.gpu_name = json.loads(msg).get("gpu", "GPU")
                 break
@@ -601,21 +646,55 @@ def render_pdf_to_pngs(
     return rendered
 
 
+def _safe_extract_zip(target: Path, unzip_dir: Path) -> bool:
+    """Safely extract zip contents with symlink rejection, path checks, and size/count limits."""
+    root = unzip_dir.resolve()
+    total_bytes = 0
+    count = 0
+    try:
+        with zipfile.ZipFile(target) as zf:
+            for info in zf.infolist():
+                if info.is_dir():
+                    continue
+                if ((info.external_attr >> 16) & 0o170000) == 0o120000:
+                    continue
+                rel = Path(info.filename)
+                if "__MACOSX" in rel.parts or rel.name.startswith("._"):
+                    continue
+                count += 1
+                total_bytes += info.file_size
+                if count > MAX_ZIP_ENTRIES or total_bytes > MAX_ZIP_TOTAL_BYTES:
+                    print(f"UYARI: Arşiv güvenlik sınırını aştı, atlandı: {target.name}", file=sys.stderr)
+                    return False
+                dest = (root / rel).resolve()
+                if not dest.is_relative_to(root):
+                    continue
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(info) as src, dest.open("wb") as out:
+                    while chunk := src.read(65536):
+                        out.write(chunk)
+    except (zipfile.BadZipFile, RuntimeError, OSError) as exc:
+        print(f"UYARI: Arşiv açılamadı ({target.name}: {type(exc).__name__}), atlandı.", file=sys.stderr)
+        return False
+    return True
+
+
+def _is_junk_path(path: Path) -> bool:
+    return "__MACOSX" in path.parts or path.name.startswith("._")
+
+
 def _expand_input_files(inputs: list[Path], work_dir: Path, max_zip_depth: int = 1) -> list[Path]:
     """Collect files from directories, regular files, and nested zip archives up to max_zip_depth."""
     raw_files: list[Path] = []
     zip_counter = 0
 
-    def is_junk(path: Path) -> bool:
-        return "__MACOSX" in path.parts or path.name.startswith("._")
-
     def walk_path(target: Path, zip_depth: int) -> None:
         nonlocal zip_counter
-        if is_junk(target):
+        if _is_junk_path(target):
             return
         if target.is_dir():
             for child in sorted(target.rglob("*")):
-                if not child.is_file() or is_junk(child):
+                if not child.is_file() or _is_junk_path(child):
                     continue
                 if child.suffix.lower() == ".zip":
                     walk_path(child, zip_depth)
@@ -625,11 +704,10 @@ def _expand_input_files(inputs: list[Path], work_dir: Path, max_zip_depth: int =
             if zip_depth > max_zip_depth:
                 return
             zip_counter += 1
-            unzip_dir = work_dir / f"unzip_{zip_counter}_{target.stem}"
+            unzip_dir = work_dir / f"unzip_{zip_counter}"
             unzip_dir.mkdir(parents=True, exist_ok=True)
-            with zipfile.ZipFile(target) as zf:
-                zf.extractall(unzip_dir)
-            walk_path(unzip_dir, zip_depth + 1)
+            if _safe_extract_zip(target, unzip_dir):
+                walk_path(unzip_dir, zip_depth + 1)
         elif target.is_file():
             raw_files.append(target)
         else:
@@ -974,50 +1052,83 @@ def call_ollama(
     return json.loads(m.group(0))
 
 
-def validate_slip(it: dict, valid_rates: set[int]) -> list[str]:
-    """Validate gross, KDV sum, and implied-gross math invariants in Decimal."""
+def _parse_breakdown_entries(bd: list) -> tuple[list[tuple[int, Decimal]], list[str]]:
+    """Parse breakdown entries safely into (rate, kdv) pairs and return any format issues."""
+    parsed: list[tuple[int, Decimal]] = []
+    for entry in bd:
+        if not isinstance(entry, dict):
+            return [], ["gecersiz_dagilim"]
+        try:
+            r_int = int(entry["rate"])
+        except (KeyError, TypeError, ValueError):
+            return [], ["gecersiz_dagilim"]
+        b_kdv = _safe_dec(entry.get("kdv"))
+        if b_kdv is None:
+            return [], ["gecersiz_dagilim"]
+        parsed.append((r_int, b_kdv))
+    return parsed, []
+
+
+def _validate_breakdown_math(
+    parsed_bd: list[tuple[int, Decimal]],
+    target_gross: Decimal,
+    kdv: Decimal,
+    valid_rates: set[int],
+) -> list[str]:
     issues: list[str] = []
-    gross = dec(it["gross_total"])
-    kdv = dec(it["kdv_total"])
-    knv = dec(it.get("konaklama_vergisi") or 0)
+    if len(parsed_bd) == 1 and parsed_bd[0][0] in valid_rates:
+        r = Decimal(parsed_bd[0][0])
+        expected = (target_gross * r / (Decimal(100) + r)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        if abs(expected - kdv) > Decimal("1.50"):
+            issues.append(f"kdv({kdv})!=beklenen({expected})")
+        return issues
+
+    implied_gross = Decimal("0.00")
+    for r_int, b_kdv in parsed_bd:
+        if r_int not in valid_rates:
+            continue
+        r = Decimal(r_int)
+        if b_kdv <= 0:
+            issues.append(f"oran%{r_int}:kdv<=0")
+        implied_gross += b_kdv * (Decimal(100) + r) / r
+    tol = max(Decimal("5.00"), target_gross * Decimal("0.005"))
+    if abs(implied_gross - target_gross) > tol:
+        issues.append(f"kdv_ima_toplami({implied_gross:.2f})!=brut({target_gross:.2f})")
+    return issues
+
+
+def validate_slip(it: dict, valid_rates: set[int]) -> list[str]:
+    """Validate gross, KDV, KNV bounds, and implied-gross math invariants in Decimal."""
+    gross = _safe_dec(it.get("gross_total"))
+    kdv = _safe_dec(it.get("kdv_total"))
+    knv = _safe_dec(it.get("konaklama_vergisi") or 0)
+    if gross is None or kdv is None or knv is None:
+        return ["gecersiz_tutar"]
+
+    issues: list[str] = []
     if gross <= 0:
         issues.append("gross<=0")
     if kdv < 0 or kdv >= gross:
         issues.append("kdv_aralik_disi")
+    if knv < 0 or kdv + knv >= gross:
+        issues.append("knv_aralik_disi")
 
     bd = it.get("kdv_breakdown") or []
     if not bd:
         issues.append("kdv_dagilimi_bos")
         return issues
 
-    rates = [int(b["rate"]) for b in bd]
+    parsed_bd, bd_errs = _parse_breakdown_entries(bd)
+    if bd_errs:
+        return issues + bd_errs
+
+    rates = [r for r, _ in parsed_bd]
     if any(r not in valid_rates for r in rates):
         issues.append(f"gecersiz_oran:{rates}")
-
-    bd_sum = sum(dec(b["kdv"]) for b in bd)
+    bd_sum = sum((k for _, k in parsed_bd), Decimal("0.00"))
     if abs(bd_sum - kdv) > Decimal("0.05"):
         issues.append(f"kdv_dagilim_toplami({bd_sum})!=kdv_total({kdv})")
-
-    if len(bd) == 1 and rates[0] in valid_rates:
-        r = Decimal(rates[0])
-        expected = ((gross - knv) * r / (Decimal(100) + r)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-        if abs(expected - kdv) > Decimal("1.50"):
-            issues.append(f"kdv({kdv})!=beklenen({expected})")
-    else:
-        implied_gross = Decimal("0.00")
-        for b in bd:
-            r_int = int(b["rate"])
-            if r_int not in valid_rates:
-                continue
-            r = Decimal(r_int)
-            b_kdv = dec(b["kdv"])
-            if b_kdv <= 0:
-                issues.append(f"oran%{r_int}:kdv<=0")
-            implied_gross += b_kdv * (Decimal(100) + r) / r
-        target_gross = gross - knv
-        tol = max(Decimal("5.00"), target_gross * Decimal("0.005"))
-        if abs(implied_gross - target_gross) > tol:
-            issues.append(f"kdv_ima_toplami({implied_gross:.2f})!=brut({target_gross:.2f})")
+    issues.extend(_validate_breakdown_math(parsed_bd, gross - knv, kdv, valid_rates))
     return issues
 
 
@@ -1083,25 +1194,40 @@ def _implied_kdv_sum(pairs: list[tuple[int, Decimal]]) -> Decimal:
     )
 
 
+def _parse_multirate_pairs(bd: list, valid_rates: set[int]) -> list[tuple[int, Decimal]] | None:
+    if len(bd) < 2:
+        return None
+    pairs: list[tuple[int, Decimal]] = []
+    for entry in bd:
+        if not isinstance(entry, dict) or not str(entry.get("rate", "")).isdigit():
+            return None
+        r_int = int(entry["rate"])
+        bg = _safe_dec(entry.get("gross") or 0)
+        if r_int not in valid_rates or bg is None:
+            return None
+        pairs.append((r_int, bg))
+    return pairs
+
+
 def reconcile_slip(data: dict, ocr_text: str, valid_rates: set[int]) -> None:
     """Deterministically repair rate/KDV math mismatches when gross_total and kdv_total are verified."""
-    gross = dec(data.get("gross_total") or 0)
-    kdv = dec(data.get("kdv_total") or 0)
-    knv = dec(data.get("konaklama_vergisi") or 0)
-    if gross <= 0 or kdv <= 0 or kdv >= gross or not validate_slip(data, valid_rates):
+    gross = _safe_dec(data.get("gross_total") or 0)
+    kdv = _safe_dec(data.get("kdv_total") or 0)
+    knv = _safe_dec(data.get("konaklama_vergisi") or 0)
+    if gross is None or kdv is None or knv is None:
+        return
+    if gross <= 0 or kdv <= 0 or knv < 0 or kdv + knv >= gross or not validate_slip(data, valid_rates):
         return
 
     target_gross = gross - knv
-    bd = data.get("kdv_breakdown") or []
-
     # 1) Multi-rate LLM breakdown: trust extracted (rate, gross) groups and recompute KDV accurately
-    if len(bd) >= 2 and all(int(b.get("rate", -1)) in valid_rates for b in bd):
-        pairs = [(int(b["rate"]), dec(b.get("gross") or 0)) for b in bd]
-        bd_gross = sum((bg for _, bg in pairs), Decimal("0.00"))
+    parsed_pairs = _parse_multirate_pairs(data.get("kdv_breakdown") or [], valid_rates)
+    if parsed_pairs is not None:
+        bd_gross = sum((bg for _, bg in parsed_pairs), Decimal("0.00"))
         if abs(bd_gross - target_gross) <= max(Decimal("1.00"), target_gross * Decimal("0.01")) and abs(
-            _implied_kdv_sum(pairs) - kdv
-        ) <= max(Decimal("0.15"), Decimal("0.02") * len(pairs)):
-            data["kdv_breakdown"] = _group_breakdown_by_rate(pairs, kdv)
+            _implied_kdv_sum(parsed_pairs) - kdv
+        ) <= max(Decimal("0.15"), Decimal("0.02") * len(parsed_pairs)):
+            data["kdv_breakdown"] = _group_breakdown_by_rate(parsed_pairs, kdv)
             return
 
     # 2) POS line-item extraction: accept only if both gross sum and implied KDV sum match exactly
@@ -1137,16 +1263,26 @@ def finalize_slip(data: dict, ocr_text: str, valid_rates: set[int]) -> list[str]
     return validate_slip(data, valid_rates)
 
 
+def _duplicate_key(it: dict) -> tuple[str, str, str] | None:
+    """Build normalized duplicate key from (fis_no, date, gross_total); skip empty fis_no."""
+    fis_no = str(it.get("fis_no", "")).strip()
+    if not fis_no:
+        return None
+    date_norm = re.sub(r"[/-]", ".", str(it.get("date", "")).strip())
+    gross = _safe_dec(it.get("gross_total"))
+    if gross is None:
+        return None
+    return (fis_no, date_norm, str(gross))
+
+
 def check_duplicates(items: list[dict]) -> list[tuple[str, str]]:
-    """Detect potential duplicate slips by (fis_no, date, gross_total)."""
+    """Detect potential duplicate slips by normalized (fis_no, date, gross_total)."""
     seen: dict[tuple[str, str, str], str] = {}
     dups: list[tuple[str, str]] = []
     for it in items:
-        key = (
-            str(it.get("fis_no", "")).strip(),
-            str(it.get("date", "")).strip(),
-            str(dec(it["gross_total"])),
-        )
+        key = _duplicate_key(it)
+        if key is None:
+            continue
         if key in seen:
             dups.append((it.get("_file", "?"), seen[key]))
         else:
@@ -1193,13 +1329,18 @@ def resolve_category(it: dict, cfg: dict) -> str:
     return cat if cat in cats else default_cat
 
 
-def build_luca_rows(items: list[dict], cfg: dict) -> list[tuple[str, float | None, float | None, str]]:
-    """Aggregate debit/credit rows using company config; e-Arşiv rows get 'EA-' prefix."""
+def _aggregate_luca_totals(
+    items: list[dict],
+    cfg: dict,
+) -> tuple[
+    dict[tuple[str, str, bool], Decimal],
+    dict[bool, Decimal],
+    dict[tuple[str, bool], Decimal],
+    Decimal,
+]:
     cats = cfg["kategoriler"]
     kdv_cfg = cfg["kdv_hesaplari"]
     knv_cat = cfg.get("knv_kategori", "konaklama")
-    knv_acct = cats[knv_cat]["hesap"] if knv_cat in cats else next(iter(cats.values()))["hesap"]
-
     exp_totals: dict[tuple[str, str, bool], Decimal] = defaultdict(lambda: Decimal("0.00"))
     knv_totals: dict[bool, Decimal] = defaultdict(lambda: Decimal("0.00"))
     kdv_totals: dict[tuple[str, bool], Decimal] = defaultdict(lambda: Decimal("0.00"))
@@ -1210,6 +1351,11 @@ def build_luca_rows(items: list[dict], cfg: dict) -> list[tuple[str, float | Non
         gross = dec(it["gross_total"])
         kdv_tot = dec(it["kdv_total"])
         knv = dec(it.get("konaklama_vergisi") or 0)
+        if knv > 0 and knv_cat not in cats:
+            raise SystemExit(
+                f"Yapılandırma hatası: KNV tutarı var ({it.get('_file', '?')}) "
+                f"ancak knv_kategori='{knv_cat}' kategoriler içinde tanımlı değil."
+            )
 
         cat_info = cats[resolve_category(it, cfg)]
         exp_totals[(cat_info["hesap"], cat_info["aciklama"], is_ea)] += gross - kdv_tot - knv
@@ -1222,44 +1368,55 @@ def build_luca_rows(items: list[dict], cfg: dict) -> list[tuple[str, float | Non
             r_key = str(int(b["rate"]))
             val = (kdv_tot - running) if idx == len(bd) - 1 else dec(b["kdv"])
             running += val
-            if r_key in kdv_cfg:
-                kdv_totals[(r_key, is_ea)] += val
-            else:
-                print(f"UYARI: Tanımsız KDV oranı %{r_key} ({it.get('_file')}) — KDV atlandı.", file=sys.stderr)
+            if r_key not in kdv_cfg:
+                raise SystemExit(
+                    f"Tanımsız KDV oranı %{r_key} ({it.get('_file', '?')}) — yapılandırmaya ekleyin veya çıkarın."
+                )
+            kdv_totals[(r_key, is_ea)] += val
+    return exp_totals, knv_totals, kdv_totals, grand_gross
+
+
+def build_luca_rows(items: list[dict], cfg: dict) -> list[tuple[str, Decimal | None, Decimal | None, str]]:
+    """Aggregate exact Decimal debit/credit rows using company config; e-Arşiv rows get 'EA-' prefix."""
+    cats = cfg["kategoriler"]
+    kdv_cfg = cfg["kdv_hesaplari"]
+    knv_cat = cfg.get("knv_kategori", "konaklama")
+    exp_totals, knv_totals, kdv_totals, grand_gross = _aggregate_luca_totals(items, cfg)
+    knv_acct = cats[knv_cat]["hesap"] if knv_cat in cats else ""
 
     def tag(desc: str, is_ea: bool) -> str:
         return f"EA-{desc}" if is_ea else desc
 
-    rows: list[tuple[str, float | None, float | None, str]] = []
+    rows: list[tuple[str, Decimal | None, Decimal | None, str]] = []
     for is_ea in (False, True):
         knv_emitted = False
         for cat_key, cat_info in cats.items():
             acct, desc = cat_info["hesap"], cat_info["aciklama"]
             amt = exp_totals.get((acct, desc, is_ea), Decimal("0.00"))
             if amt > 0:
-                rows.append((acct, float(amt), None, tag(desc, is_ea)))
+                rows.append((acct, amt, None, tag(desc, is_ea)))
             if cat_key == knv_cat and knv_totals[is_ea] > 0:
-                rows.append((knv_acct, float(knv_totals[is_ea]), None, tag(cfg["knv_aciklama"], is_ea)))
+                rows.append((knv_acct, knv_totals[is_ea], None, tag(cfg["knv_aciklama"], is_ea)))
                 knv_emitted = True
         if not knv_emitted and knv_totals[is_ea] > 0:
-            rows.append((knv_acct, float(knv_totals[is_ea]), None, tag(cfg["knv_aciklama"], is_ea)))
+            rows.append((knv_acct, knv_totals[is_ea], None, tag(cfg["knv_aciklama"], is_ea)))
 
         for r_key in sorted(kdv_cfg.keys(), key=int):
             if kdv_totals[(r_key, is_ea)] > 0:
                 info = kdv_cfg[r_key]
-                rows.append((info["hesap"], float(kdv_totals[(r_key, is_ea)]), None, tag(info["aciklama"], is_ea)))
+                rows.append((info["hesap"], kdv_totals[(r_key, is_ea)], None, tag(info["aciklama"], is_ea)))
 
-    rows.append((cfg["karsi_hesap"], None, float(grand_gross), cfg["karsi_hesap_aciklama"]))
+    rows.append((cfg["karsi_hesap"], None, grand_gross, cfg["karsi_hesap_aciklama"]))
     return rows
 
 
 def build_df(
-    rows: list[tuple[str, float | None, float | None, str]],
+    rows: list[tuple[str, Decimal | None, Decimal | None, str]],
     fis_no: str,
     fis_date: str,
     cfg: dict,
 ) -> list[dict[str, object]]:
-    """Build Luca 14-column record list and verify Borç == Alacak in Decimal."""
+    """Build Luca 14-column record list and verify Borç == Alacak in exact Decimal."""
     data: list[dict[str, object]] = [
         {
             "Fiş No": fis_no,
@@ -1286,6 +1443,15 @@ def build_df(
     return data
 
 
+def _safe_xlsx_value(val: object) -> object:
+    """Convert Decimal to float for openpyxl and guard strings against formula injection."""
+    if isinstance(val, Decimal):
+        return float(val)
+    if isinstance(val, str) and val and val[0] in ("=", "+", "-", "@"):
+        return f"'{val}"
+    return val
+
+
 def write_xlsx(rows: list[dict[str, object]], out: Path) -> None:
     """Write Luca 'Fiş Aktarım Şablon' sheet with pre-sized column widths."""
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -1295,7 +1461,7 @@ def write_xlsx(rows: list[dict[str, object]], out: Path) -> None:
     ws.title = "Fiş Aktarım Şablon"
     ws.append(COLS)
     for rec in rows:
-        ws.append([rec[c] for c in COLS])
+        ws.append([_safe_xlsx_value(rec[c]) for c in COLS])
     widths = {
         "A": 16,
         "B": 12,
@@ -1623,17 +1789,16 @@ def run_round2_vision_stage(
 
 
 def deduplicate_items(items: list[dict]) -> tuple[list[dict], list[dict]]:
-    """Keep first slip for each (fis_no, date, gross_total) key and return (unique, dropped_manual)."""
+    """Keep first slip for each normalized (fis_no, date, gross_total) key and return (unique, dropped_manual)."""
     seen: dict[tuple[str, str, str], str] = {}
     unique: list[dict] = []
     dropped: list[dict] = []
     for it in items:
-        key = (
-            str(it.get("fis_no", "")).strip(),
-            str(it.get("date", "")).strip(),
-            str(dec(it["gross_total"])),
-        )
+        key = _duplicate_key(it)
         fname = it.get("_file", "?")
+        if key is None:
+            unique.append(it)
+            continue
         if key in seen:
             dropped.append({"file": fname, "reason": f"Mükerrer fiş çıkarıldı ({seen[key]} ile aynı)", "partial": it})
         else:
@@ -1643,7 +1808,7 @@ def deduplicate_items(items: list[dict]) -> tuple[list[dict], list[dict]]:
 
 
 def _write_sidecar_json(json_out: Path, items: list[dict], manual_docs: list[dict]) -> None:
-    payload_out = {"items": items, "manual_required": manual_docs} if manual_docs else items
+    payload_out = {"items": items, "manual_required": manual_docs}
     json_out.write_text(json.dumps(payload_out, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
@@ -1914,6 +2079,8 @@ def apply_corrections(
         it = items[idx - 1]
         action = u.get("action")
         if action == "exclude":
+            if (idx - 1) in to_exclude:
+                continue
             to_exclude.add(idx - 1)
             manual_docs.append(
                 {"file": it.get("_file", f"#{idx}"), "reason": "Kullanıcı tarafından çıkarıldı", "partial": it}
@@ -1929,6 +2096,22 @@ def apply_corrections(
     return new_items, manual_docs, logs
 
 
+def _remap_notes_after_exclude(notes: list[dict], prev_files: list[str], curr_files: list[str]) -> list[dict]:
+    """Remap 1-based advisory note indices after items are excluded."""
+    new_pos = {fname: i + 1 for i, fname in enumerate(curr_files)}
+    remapped: list[dict] = []
+    for n in notes:
+        old_idx = int(n.get("index", 0))
+        if not (1 <= old_idx <= len(prev_files)):
+            continue
+        fname = prev_files[old_idx - 1]
+        if fname in new_pos:
+            updated = dict(n)
+            updated["index"] = new_pos[fname]
+            remapped.append(updated)
+    return remapped
+
+
 def interactive_review_loop(
     items: list[dict],
     manual_docs: list[dict],
@@ -1942,6 +2125,8 @@ def interactive_review_loop(
     if not sys.stdin.isatty():
         return items, manual_docs
 
+    out = Path(args.output).expanduser().resolve()
+    json_out = Path(args.save_json).expanduser().resolve() if args.save_json else out.with_suffix(".json")
     cat_help = ", ".join(f"{k}={v['hesap']}" for k, v in cfg["kategoriler"].items())
     while items:
         reply = input(
@@ -1962,18 +2147,25 @@ def interactive_review_loop(
         if not updates:
             print("Eşleşen bir değişiklik bulunamadı.", flush=True)
             continue
+        prev_files = [str(it.get("_file", f"#{i}")) for i, it in enumerate(items, 1)]
         items, manual_docs, logs = apply_corrections(updates, items, manual_docs, cfg)
         if not logs:
             print("Geçerli bir güncelleme uygulanmadı.", flush=True)
             continue
+        curr_files = [str(it.get("_file", f"#{i}")) for i, it in enumerate(items, 1)]
+        notes = _remap_notes_after_exclude(notes, prev_files, curr_files)
         for ln in logs:
             print(f"  * {ln}", flush=True)
-        export_outputs(items, manual_docs, cfg, args)
+        if items:
+            export_outputs(items, manual_docs, cfg, args)
+        else:
+            _write_sidecar_json(json_out, [], manual_docs)
+            print(f"\nTüm fişler çıkarıldı. Güncel JSON kaydedildi: {json_out}", flush=True)
     return items, manual_docs
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="İki turlu GPU-only POS/ÖKC -> Luca Masraf Beyanı (.xlsx) aracı (v1.7).")
+    p = argparse.ArgumentParser(description="İki turlu GPU-first POS/ÖKC -> Luca Masraf Beyanı (.xlsx) aracı (v1.8).")
     p.add_argument("inputs", nargs="*", help="PDF/görsel dosyaları, klasör veya .zip arşivi")
     p.add_argument("-o", "--output", default="fis_ozet_masraf_beyani.xlsx", help="Çıktı Excel yolu")
     p.add_argument("--config", help="Firma hesap planı JSON dosyası (çoklu şirket için)")

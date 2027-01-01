@@ -187,30 +187,38 @@ uv tool run --from huggingface-hub hf download PaddlePaddle/PP-OCRv6_medium_rec 
 
 ## 9. Kullanım (`fis_to_luca.py`)
 
-Linux'ta doğrudan `./fis_to_luca.py`, Windows 11'de (ve tüm platformlarda) `uv run fis_to_luca.py` şeklinde çalıştırabilirsiniz:
+CUDA GPU'lu Linux sistemlerde doğrudan `./fis_to_luca.py`, AMD/Vulkan/CPU/Windows sistemlerde ise `uv run python fis_to_luca.py` (PEP 723 `paddlepaddle-gpu` bağımlılığını atlayarak senkronize `.venv` kullanır) şeklinde çalıştırabilirsiniz:
 
 ```bash
-# Standart etkileşimli çalıştırma (düşük kaliteli belgeler için Tur 2'yi sorar):
-uv run fis_to_luca.py ~/Downloads/fisler.zip --r2-model qwen3.5:9b -o fis_ozet_masraf_beyani.xlsx
+# Kurulu GPU belleğini, Ollama modellerini ve otomatik seçimi kontrol etme:
+uv run python fis_to_luca.py --list-models
+
+# Standart etkileşimli çalıştırma (modeller ve OCR motoru otomatik seçilir):
+uv run python fis_to_luca.py ~/Downloads/fisler.zip -o fis_ozet_masraf_beyani.xlsx
+
+# Belirli motor ve modellerle çalıştırma (ör. Vulkan üzerinde glm-ocr + gemma4:12b + qwen3-vl:8b):
+uv run python fis_to_luca.py ~/Downloads/fisler.zip --ocr-engine ollama-ocr --ocr-model glm-ocr --r1-model gemma4:12b --r2-model qwen3-vl:8b -o fis_ozet_masraf_beyani.xlsx
 
 # Özel şirket hesap planı, otomatik Tur 2 ve otomatik mükerrer temizliği ile çalıştırma:
-uv run fis_to_luca.py ~/Downloads/fisler.zip --config ./firma_b.json --round2 auto --dedupe --r2-model qwen3.5:9b -o firma_b_masraf.xlsx
+uv run python fis_to_luca.py ~/Downloads/fisler.zip --config ./firma_b.json --round2 auto --dedupe -o firma_b_masraf.xlsx
 
 # Etkileşimli olmayan / betik çalıştırma (AI danışma adımını atlar):
-uv run fis_to_luca.py ~/Downloads/klasor --round2 auto --dedupe --no-advise -o fis_ozet_masraf_beyani.xlsx
+uv run python fis_to_luca.py ~/Downloads/klasor --round2 auto --dedupe --no-advise -o fis_ozet_masraf_beyani.xlsx
 
 # Yeni şirket için örnek JSON yapılandırması oluşturma:
-uv run fis_to_luca.py --init-config firma_b.json
+uv run python fis_to_luca.py --init-config firma_b.json
 
 # Manuel düzeltme sonrası JSON'dan anında Excel üretme:
-uv run fis_to_luca.py --from-json fis_ozet_masraf_beyani.json --config ./firma_b.json -o fis_ozet_masraf_beyani.xlsx
+uv run python fis_to_luca.py --from-json fis_ozet_masraf_beyani.json --config ./firma_b.json -o fis_ozet_masraf_beyani.xlsx
 ```
 
 ## 10. Geliştirme Testleri
 
 ```bash
-uv run --python 3.12 --with pytest --with ruff --with pypdfium2 --with pandas --with openpyxl --with pillow --with requests ruff check .
-uv run --python 3.12 --with pytest --with ruff --with pypdfium2 --with pandas --with openpyxl --with pillow --with requests pytest -v
+uv sync --frozen --extra dev
+uv run ruff check fis_to_luca.py tests
+uv run ruff format --check fis_to_luca.py tests
+uv run pytest -v tests
 ```
 
 ## 11. Lisans

@@ -108,7 +108,7 @@ def test_build_luca_rows_knv_770_and_ea_tagging() -> None:
     assert {r["Belge Türü"] for r in records} == {"MF"}
 
     hotel_rows = [r for r in records if r["Hesap Kodu"] == "770.02.0019"]
-    assert [r["Borç"] for r in hotel_rows] == [5405.41, 54.05]
+    assert [r["Borç"] for r in hotel_rows] == [Decimal("5405.41"), Decimal("54.05")]
     assert [r["Detay Açıklama"] for r in hotel_rows] == [
         "Seyahat ve konaklama giderleri",
         "Konaklama vergisi giderleri",
@@ -519,3 +519,132 @@ def test_round2_vision_full_image_and_prompt_without_ocr(tmp_path: Path, monkeyp
     assert len(recovered) == 1 and not manual
     assert captured["y_range"] is None
     assert "Tur 1 OCR metni yok" in str(captured["prompt"])
+
+
+def test_validate_slip_rejects_bad_knv_and_malformed_numbers() -> None:
+    valid_rates = {1, 10, 20}
+    neg_knv = {
+        "gross_total": 100.0,
+        "kdv_total": 10.0,
+        "konaklama_vergisi": -5.0,
+        "kdv_breakdown": [{"rate": 10, "kdv": 10.0, "gross": 105.0}],
+    }
+    assert "knv_aralik_disi" in fl.validate_slip(neg_knv, valid_rates)
+
+    huge_knv = {
+        "gross_total": 100.0,
+        "kdv_total": 20.0,
+        "konaklama_vergisi": 85.0,
+        "kdv_breakdown": [{"rate": 20, "kdv": 20.0, "gross": 15.0}],
+    }
+    assert "knv_aralik_disi" in fl.validate_slip(huge_knv, valid_rates)
+
+    nan_gross = {
+        "gross_total": "NaN",
+        "kdv_total": 10.0,
+        "konaklama_vergisi": 0.0,
+        "kdv_breakdown": [{"rate": 10, "kdv": 10.0, "gross": 100.0}],
+    }
+    assert fl.validate_slip(nan_gross, valid_rates) == ["gecersiz_tutar"]
+
+    bad_bd = {
+        "gross_total": 110.0,
+        "kdv_total": 10.0,
+        "konaklama_vergisi": 0.0,
+        "kdv_breakdown": [{"rate": "abc", "kdv": 10.0}],
+    }
+    assert "gecersiz_dagilim" in fl.validate_slip(bad_bd, valid_rates)
+
+
+def test_resolve_period_dates_rules() -> None:
+    assert fl.resolve_period_dates([{"date": "04.12.2026"}], None, None) == ("2026/12/0001", "15.12.2026")
+    assert fl.resolve_period_dates([{"date": "10.02.2028"}], None, None) == ("2028/02/0001", "29.02.2028")
+    assert fl.resolve_period_dates([{"date": "15/01/2027"}], None, None) == ("2027/01/0001", "31.01.2027")
+
+
+def test_duplicate_keys_skip_empty_fis_no_and_normalize_dates() -> None:
+    items = [
+        {"_file": "empty1.pdf", "fis_no": "", "date": "12.10.2026", "gross_total": 100.0},
+        {"_file": "empty2.pdf", "fis_no": "", "date": "12.10.2026", "gross_total": 100.0},
+        {"_file": "dup1.pdf", "fis_no": "0010", "date": "04/12/2026", "gross_total": 250.0},
+        {"_file": "dup2.pdf", "fis_no": "0010", "date": "04.12.2026", "gross_total": 250.0},
+    ]
+    assert fl.check_duplicates(items) == [("dup2.pdf", "dup1.pdf")]
+    unique, dropped = fl.deduplicate_items(items)
+    assert [u["_file"] for u in unique] == ["empty1.pdf", "empty2.pdf", "dup1.pdf"]
+    assert [d["file"] for d in dropped] == ["dup2.pdf"]
+
+
+def test_build_luca_rows_rejects_undefined_kdv_and_missing_knv_category() -> None:
+    import pytest
+
+    cfg = fl.load_config(None)
+    bad_kdv_item = [
+        {
+            "_file": "weird.pdf",
+            "category": "yemek_ikram",
+            "gross_total": 108.0,
+            "kdv_total": 8.0,
+            "konaklama_vergisi": 0.0,
+            "kdv_breakdown": [{"rate": 8, "kdv": 8.0, "gross": 108.0}],
+        }
+    ]
+    with pytest.raises(SystemExit, match="Tanımsız KDV oranı"):
+        fl.build_luca_rows(bad_kdv_item, cfg)
+
+    cfg_no_knv = fl.load_config(None)
+    cfg_no_knv["kategoriler"].pop("konaklama")
+    knv_item = [
+        {
+            "_file": "hotel.pdf",
+            "category": "yemek_ikram",
+            "gross_total": 111.0,
+            "kdv_total": 10.0,
+            "konaklama_vergisi": 1.0,
+            "kdv_breakdown": [{"rate": 10, "kdv": 10.0, "gross": 110.0}],
+        }
+    ]
+    with pytest.raises(SystemExit, match="knv_kategori"):
+        fl.build_luca_rows(knv_item, cfg_no_knv)
+
+
+def test_apply_corrections_dedupes_excludes_and_remaps_notes() -> None:
+    cfg = fl.load_config(None)
+    items = [
+        {"_file": "a.pdf", "category": "yemek_ikram"},
+        {"_file": "b.pdf", "category": "yemek_ikram"},
+        {"_file": "c.pdf", "category": "yemek_ikram"},
+    ]
+    updates = [
+        {"index": 2, "action": "exclude", "category": ""},
+        {"index": 2, "action": "exclude", "category": ""},
+    ]
+    new_items, manual, logs = fl.apply_corrections(updates, items, [], cfg)
+    assert [i["_file"] for i in new_items] == ["a.pdf", "c.pdf"]
+    assert len(manual) == 1
+    assert len(logs) == 1
+
+    notes = [{"index": 2, "reason": "drop"}, {"index": 3, "reason": "check c"}]
+    remapped = fl._remap_notes_after_exclude(notes, ["a.pdf", "b.pdf", "c.pdf"], ["a.pdf", "c.pdf"])
+    assert remapped == [{"index": 2, "reason": "check c"}]
+
+
+def test_load_config_validation_and_safe_xlsx_and_zip(tmp_path: Path) -> None:
+    import pytest
+
+    bad_cfg = tmp_path / "bad.json"
+    bad_cfg.write_text(json.dumps({"kategoriler": {}}), encoding="utf-8")
+    with pytest.raises(SystemExit, match="kategoriler"):
+        fl.load_config(str(bad_cfg))
+
+    assert fl._safe_xlsx_value(Decimal("12.34")) == 12.34
+    assert fl._safe_xlsx_value("=SUM(A1:A2)") == "'=SUM(A1:A2)"
+    assert fl._safe_xlsx_value("Normal") == "Normal"
+
+    sidecar = tmp_path / "sidecar.json"
+    fl._write_sidecar_json(sidecar, [{"_file": "a.pdf"}], [])
+    assert json.loads(sidecar.read_text(encoding="utf-8")) == {"items": [{"_file": "a.pdf"}], "manual_required": []}
+
+    corrupt = tmp_path / "bad.zip"
+    corrupt.write_bytes(b"not a zip")
+    assert fl._expand_input_files([corrupt], tmp_path / "work") == []
