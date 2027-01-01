@@ -99,11 +99,11 @@ ROUND1_MODEL_PREFERENCES_SMALL = (
 )
 ROUND2_VISION_PREFERENCES = (
     "gemma4:26b",
-    "qwen3-vl:8b",
+    "gemma4:12b",
     "qwen3.5:9b",
     "qwen3.5-9b-uncensored:latest",
-    "gemma4:12b",
     "gemma4:e4b",
+    "qwen3-vl:8b",
 )
 OLLAMA_OCR_PREFERENCES = ("glm-ocr", "glm-ocr:latest")
 _HTTP_SESSION: requests.Session | None = None
