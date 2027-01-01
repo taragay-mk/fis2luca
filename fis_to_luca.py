@@ -82,6 +82,7 @@ BENCHMARK_EXPECTED_GROSS = Decimal("351.00")
 BENCHMARK_EXPECTED_KDV = Decimal("31.91")
 OCR_ENGINE_CHOICES = ("auto", "paddle", "ollama-ocr", "vision")
 SMALL_VRAM_CUTOFF_GB = 10.0
+UNIFIED_RAM_OS_RESERVE_GB = 10.0
 ROUND1_MODEL_PREFERENCES_LARGE = (
     "qwen3:30b-a3b",
     "gemma4:26b",
@@ -873,6 +874,47 @@ def _read_nvidia_memory_gb() -> float | None:
     return None
 
 
+def detect_system_ram_gb() -> float | None:
+    """Read Linux MemTotal (GiB) from /proc/meminfo for unified-RAM safety headroom."""
+    meminfo = Path("/proc/meminfo")
+    if not meminfo.is_file():
+        return None
+    with contextlib.suppress(OSError, ValueError):
+        for line in meminfo.read_text(encoding="utf-8").splitlines():
+            if line.startswith("MemTotal:"):
+                kb = int(line.split()[1])
+                return round(kb / (1024 * 1024), 2)
+    return None
+
+
+def detect_safe_model_max_gb() -> float | None:
+    """Return safe max model size (GiB) on unified-RAM/iGPU systems so OS/desktop never OOMs."""
+    if _read_nvidia_memory_gb() is not None:
+        return None
+    sys_ram = detect_system_ram_gb()
+    if sys_ram is None:
+        return None
+    return max(4.0, round(sys_ram - UNIFIED_RAM_OS_RESERVE_GB, 1))
+
+
+def _filter_safe_models(models_meta: list[dict], max_gb: float | None) -> tuple[list[str], list[str]]:
+    """Split models into (safe_names, skipped_oversized_names) according to max_gb."""
+    all_names = [str(m["name"]) for m in models_meta]
+    if max_gb is None:
+        return all_names, []
+    safe: list[str] = []
+    skipped: list[str] = []
+    for m in models_meta:
+        name = str(m["name"])
+        raw_size = m.get("size")
+        size_gb = (float(raw_size) / (1024**3)) if isinstance(raw_size, (int, float)) and raw_size > 0 else 0.0
+        if size_gb > max_gb:
+            skipped.append(name)
+        else:
+            safe.append(name)
+    return (safe, skipped) if safe else (all_names, [])
+
+
 def detect_local_gpu_memory_gb() -> float | None:
     """Detect available GPU memory (GiB) via NVIDIA SMI or Linux AMDGPU sysfs."""
     nv = _read_nvidia_memory_gb()
@@ -1165,17 +1207,25 @@ def run_model_benchmark(
     """Run a self-contained synthetic Turkish receipt benchmark and save winning model ranking."""
     ocr_prompt, vision_prompt, schema = build_prompt_and_schema(cfg)
     valid_rates = {int(r) for r in cfg["kdv_hesaplari"]}
-    installed = [str(m["name"]) for m in list_ollama_models(chat_url)]
-    if not installed:
+    models_meta = list_ollama_models(chat_url)
+    if not models_meta:
         raise SystemExit("HATA: Ollama sunucusuna ulaşılamadı veya kurulu model bulunamadı.")
 
+    safe_max_gb = detect_safe_model_max_gb()
+    safe_names, skipped_names = _filter_safe_models(models_meta, safe_max_gb)
+    if skipped_names:
+        print(
+            f"Bellek güvenliği (limit={safe_max_gb:.1f} GiB): atlanan büyük modeller -> {', '.join(skipped_names)}",
+            flush=True,
+        )
+    installed = [str(m["name"]) for m in models_meta]
     gpu_mem_gb = detect_local_gpu_memory_gb()
     cap_cache: dict[str, set[str]] = {}
     img_b64 = _make_benchmark_receipt_b64()
-    print(f"Sentetik fiş testi başlıyor ({len(installed)} kurulu model)...", flush=True)
+    print(f"Sentetik fiş testi başlıyor ({len(safe_names)} güvenli kurulu model)...", flush=True)
 
-    ocr_models = [m for m in installed if _is_ocr_model_name(m)]
-    llm_models = [m for m in installed if not _is_ocr_model_name(m) and not _is_embed_model_name(m)]
+    ocr_models = [m for m in safe_names if _is_ocr_model_name(m)]
+    llm_models = [m for m in safe_names if not _is_ocr_model_name(m) and not _is_embed_model_name(m)]
     vis_models = [m for m in llm_models if _model_supports_vision(m, chat_url, cap_cache)]
 
     ocr_ranked = _rank_benchmark_entries([_bench_single_ocr(m, img_b64, chat_url, timeout) for m in ocr_models])
@@ -1222,12 +1272,14 @@ def select_runtime_models(
     """Select the best OCR engine and Ollama models available on the running machine."""
     models_meta = list_ollama_models(chat_url)
     installed = [str(m["name"]) for m in models_meta]
+    safe_max_gb = detect_safe_model_max_gb()
+    candidates, skipped_oversized = _filter_safe_models(models_meta, safe_max_gb)
     gpu_mem_gb = detect_local_gpu_memory_gb()
     cap_cache: dict[str, set[str]] = {}
 
-    rank_r1 = _pick_from_ranking(ranking, "r1_model", installed)
-    rank_r2 = _pick_from_ranking(ranking, "r2_model", installed)
-    rank_ocr = _pick_from_ranking(ranking, "ocr_model", installed)
+    rank_r1 = _pick_from_ranking(ranking, "r1_model", candidates)
+    rank_r2 = _pick_from_ranking(ranking, "r2_model", candidates)
+    rank_ocr = _pick_from_ranking(ranking, "ocr_model", candidates)
     rank_engine = (
         str(ranking["selected"].get("ocr_engine", "")) if ranking and isinstance(ranking.get("selected"), dict) else ""
     )
@@ -1244,9 +1296,9 @@ def select_runtime_models(
         elif rank_engine == "vision":
             eff_eng = "vision"
 
-    ocr_engine, ocr_model = _resolve_ocr_backend(eff_eng, eff_ocr, installed)
-    r1_model = _resolve_r1_model(eff_r1, installed, gpu_mem_gb)
-    r2_model = _resolve_r2_model(eff_r2, installed, chat_url, cap_cache)
+    ocr_engine, ocr_model = _resolve_ocr_backend(eff_eng, eff_ocr, candidates)
+    r1_model = _resolve_r1_model(eff_r1, candidates, gpu_mem_gb)
+    r2_model = _resolve_r2_model(eff_r2, candidates, chat_url, cap_cache)
     new_models = (
         sorted(set(installed) - set(ranking.get("installed_models", [])))
         if ranking and isinstance(ranking.get("installed_models"), list)
@@ -1258,6 +1310,8 @@ def select_runtime_models(
         "r1_model": r1_model,
         "r2_model": r2_model,
         "gpu_mem_gb": gpu_mem_gb,
+        "safe_model_max_gb": safe_max_gb,
+        "skipped_oversized": skipped_oversized,
         "installed_models": installed,
         "new_models": new_models,
         "ranking_used": ranking is not None,

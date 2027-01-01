@@ -754,3 +754,29 @@ def test_model_benchmark_save_load_and_ranking_override(tmp_path: Path, monkeypa
     ovr = fl.select_runtime_models("custom:1b", "auto", "ollama-ocr", "auto", fl.OLLAMA_CHAT_URL, ranking=loaded)
     assert ovr["r1_model"] == "custom:1b"
     assert ovr["ocr_engine"] == "ollama-ocr"
+
+
+def test_unified_ram_safety_skips_oversized_models(monkeypatch) -> None:
+    gib = 1024**3
+    installed = [
+        {"name": "gemma4:26b", "size": int(18.0 * gib)},
+        {"name": "qwen3:30b-a3b", "size": int(18.0 * gib)},
+        {"name": "gemma4:12b", "size": int(8.0 * gib)},
+        {"name": "glm-ocr:latest", "size": int(2.7 * gib)},
+    ]
+    caps = {
+        "gemma4:26b": {"completion", "vision"},
+        "gemma4:12b": {"completion", "vision"},
+        "glm-ocr:latest": {"completion", "vision"},
+    }
+    monkeypatch.setattr(fl, "list_ollama_models", lambda _url: installed)
+    monkeypatch.setattr(fl, "get_ollama_model_capabilities", lambda m, _url: caps.get(m, set()))
+    monkeypatch.setattr(fl, "detect_local_gpu_memory_gb", lambda: 26.0)
+    monkeypatch.setattr(fl, "detect_safe_model_max_gb", lambda: 15.2)
+    monkeypatch.setattr(fl, "is_paddle_cuda_available", lambda: False)
+
+    sel = fl.select_runtime_models("auto", "auto", "auto", "auto", fl.OLLAMA_CHAT_URL)
+    assert sel["r1_model"] == "gemma4:12b"
+    assert sel["r2_model"] == "gemma4:12b"
+    assert sel["ocr_model"] == "glm-ocr:latest"
+    assert sel["skipped_oversized"] == ["gemma4:26b", "qwen3:30b-a3b"]
