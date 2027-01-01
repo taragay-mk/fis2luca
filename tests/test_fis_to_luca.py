@@ -689,3 +689,68 @@ def test_load_config_validation_and_safe_xlsx_and_zip(tmp_path: Path) -> None:
     corrupt = tmp_path / "bad.zip"
     corrupt.write_bytes(b"not a zip")
     assert fl._expand_input_files([corrupt], tmp_path / "work") == []
+
+
+def test_model_benchmark_save_load_and_ranking_override(tmp_path: Path, monkeypatch) -> None:
+    installed = [
+        {"name": "qwen3:30b-a3b"},
+        {"name": "gemma4:26b"},
+        {"name": "glm-ocr:latest"},
+    ]
+    caps = {"gemma4:26b": {"completion", "vision"}, "glm-ocr:latest": {"completion", "vision"}}
+    monkeypatch.setattr(fl, "list_ollama_models", lambda _url: installed)
+    monkeypatch.setattr(fl, "get_ollama_model_capabilities", lambda m, _url: caps.get(m, set()))
+    monkeypatch.setattr(fl, "detect_local_gpu_memory_gb", lambda: 26.0)
+    monkeypatch.setattr(fl, "is_paddle_cuda_available", lambda: False)
+    monkeypatch.setattr(fl, "unload_ollama_model", lambda *_args: None)
+
+    monkeypatch.setattr(
+        fl,
+        "call_ollama_ocr",
+        lambda *_args: "YATIK DONER\nTOPKDV *31,91\nTOPLAM *351,00",
+    )
+
+    def fake_ollama(model, _prompt, _think, _url, _timeout, _schema, image_b64=None):
+        if model == "qwen3:30b-a3b":
+            return {
+                "merchant": "YATIK DONER",
+                "date": "04.12.2026",
+                "fis_no": "0025",
+                "is_e_arsiv": False,
+                "category": "yemek_ikram",
+                "gross_total": 351.0,
+                "kdv_total": 31.91,
+                "konaklama_vergisi": 0.0,
+                "kdv_breakdown": [{"rate": 10, "kdv": 31.91, "gross": 351.0}],
+            }
+        return {
+            "merchant": "YATIK DONER",
+            "date": "04.12.2026",
+            "fis_no": "0025",
+            "is_e_arsiv": False,
+            "category": "yemek_ikram",
+            "gross_total": 351.0,
+            "kdv_total": 31.91,
+            "konaklama_vergisi": 0.0,
+            "kdv_breakdown": [{"rate": 10, "kdv": 31.91, "gross": 351.0}],
+        }
+
+    monkeypatch.setattr(fl, "call_ollama", fake_ollama)
+
+    ranking_path = tmp_path / "model_ranking.json"
+    ranking = fl.run_model_benchmark(fl.OLLAMA_CHAT_URL, fl.load_config(None), ranking_path)
+    loaded = fl.load_model_ranking(ranking_path)
+    assert loaded is not None and loaded["selected"] == ranking["selected"]
+    assert loaded["selected"]["r1_model"] in {"qwen3:30b-a3b", "gemma4:26b"}
+    assert loaded["selected"]["r2_model"] == "gemma4:26b"
+
+    # Saved ranking is applied on auto selection, and detects newly pulled models
+    installed.append({"name": "new-model:7b"})
+    sel = fl.select_runtime_models("auto", "auto", "auto", "auto", fl.OLLAMA_CHAT_URL, ranking=loaded)
+    assert sel["ranking_used"] is True
+    assert sel["new_models"] == ["new-model:7b"]
+
+    # Explicit CLI override always wins over saved ranking
+    ovr = fl.select_runtime_models("custom:1b", "auto", "ollama-ocr", "auto", fl.OLLAMA_CHAT_URL, ranking=loaded)
+    assert ovr["r1_model"] == "custom:1b"
+    assert ovr["ocr_engine"] == "ollama-ocr"

@@ -59,7 +59,7 @@ os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")
 import openpyxl
 import pypdfium2 as pdfium
 import requests
-from PIL import Image, ImageEnhance, ImageOps
+from PIL import Image, ImageDraw, ImageEnhance, ImageOps
 
 OLLAMA_CHAT_URL = "http://127.0.0.1:11434/api/chat"
 ROUND1_MODEL = "gemma4:e4b"
@@ -68,6 +68,18 @@ OLLAMA_OCR_DEFAULT_MODEL = "glm-ocr"
 OLLAMA_OCR_PROMPT = "Text Recognition:"
 DEFAULT_NUM_CTX = 8192
 DEFAULT_KEEP_ALIVE = "10m"
+MODEL_RANKING_PATH = Path.home() / ".config" / "fis2luca" / "model_ranking.json"
+BENCHMARK_OCR_TEXT = (
+    "YATIK DONER LTD\n"
+    "TARIH: 04.12.2026 | FIS NO: 0025\n"
+    "TAVUK DONER | %10 | *300,00\n"
+    "AYRAN | %10 | *51,00\n"
+    "TOPKDV | *31,91\n"
+    "TOPLAM | *351,00\n"
+    "EKU NO: 0003 | Z NO: 0120"
+)
+BENCHMARK_EXPECTED_GROSS = Decimal("351.00")
+BENCHMARK_EXPECTED_KDV = Decimal("31.91")
 OCR_ENGINE_CHOICES = ("auto", "paddle", "ollama-ocr", "vision")
 SMALL_VRAM_CUTOFF_GB = 10.0
 ROUND1_MODEL_PREFERENCES_LARGE = (
@@ -987,12 +999,225 @@ def _resolve_ocr_backend(
     return "vision", ocr_model
 
 
+def load_model_ranking(path: Path) -> dict | None:
+    """Load saved per-PC benchmark ranking JSON if present and valid."""
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def save_model_ranking(ranking: dict, path: Path) -> None:
+    """Persist per-PC benchmark ranking JSON atomically."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(ranking, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def _pick_from_ranking(
+    ranking: dict | None,
+    key: str,
+    installed: list[str],
+) -> str | None:
+    if not ranking:
+        return None
+    sel = ranking.get("selected")
+    if not isinstance(sel, dict):
+        return None
+    name = sel.get(key)
+    if not isinstance(name, str) or not name:
+        return None
+    return _match_installed_model(name, installed)
+
+
+def _rank_benchmark_entries(entries: list[dict]) -> list[dict]:
+    """Sort benchmark entries with passing runs first, then fastest elapsed seconds."""
+    return sorted(entries, key=lambda e: (not bool(e.get("passed")), float(e.get("sec", 9999.0))))
+
+
+def _make_benchmark_receipt_b64() -> str:
+    """Render a small synthetic Turkish receipt PNG for offline, zero-PII benchmarking."""
+    im = Image.new("RGB", (600, 320), "white")
+    draw = ImageDraw.Draw(im)
+    y = 24
+    for ln in BENCHMARK_OCR_TEXT.splitlines():
+        draw.text((24, y), ln, fill="black")
+        y += 40
+    buf = io.BytesIO()
+    im.save(buf, format="PNG")
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def _score_benchmark_slip(data: dict, valid_rates: set[int]) -> tuple[bool, list[str]]:
+    issues = finalize_slip(data, BENCHMARK_OCR_TEXT, valid_rates)
+    gross = _safe_dec(data.get("gross_total"))
+    kdv = _safe_dec(data.get("kdv_total"))
+    if gross != BENCHMARK_EXPECTED_GROSS or kdv != BENCHMARK_EXPECTED_KDV:
+        issues.append(f"tutar_uyusmaz:{gross}/{kdv}")
+    return (not issues), issues
+
+
+def _bench_single_r1(
+    model: str,
+    ocr_prompt: str,
+    schema: dict,
+    valid_rates: set[int],
+    chat_url: str,
+    timeout: float,
+) -> dict:
+    t0 = time.perf_counter()
+    try:
+        data = call_ollama(model, ocr_prompt + BENCHMARK_OCR_TEXT, False, chat_url, timeout, schema)
+        dt = round(time.perf_counter() - t0, 2)
+        passed, issues = _score_benchmark_slip(data, valid_rates)
+        return {"model": model, "passed": passed, "sec": dt, "issues": issues}
+    except Exception as exc:
+        dt = round(time.perf_counter() - t0, 2)
+        return {"model": model, "passed": False, "sec": dt, "issues": [type(exc).__name__]}
+    finally:
+        unload_ollama_model(model, chat_url)
+
+
+def _bench_single_vision(
+    model: str,
+    img_b64: str,
+    vision_prompt: str,
+    schema: dict,
+    valid_rates: set[int],
+    chat_url: str,
+    timeout: float,
+) -> dict:
+    full_prompt = (
+        f"{vision_prompt}\n\n"
+        "NOT: Tur 1 OCR metni yok; görselde tüm fiş görünmektedir. "
+        "İşletme adı, tarih, fiş/belge no, kategori ve e-arşiv bilgisini de doğrudan görselden oku."
+    )
+    t0 = time.perf_counter()
+    try:
+        data = call_ollama(model, full_prompt, False, chat_url, timeout, schema, image_b64=img_b64)
+        dt = round(time.perf_counter() - t0, 2)
+        passed, issues = _score_benchmark_slip(data, valid_rates)
+        return {"model": model, "passed": passed, "sec": dt, "issues": issues}
+    except Exception as exc:
+        dt = round(time.perf_counter() - t0, 2)
+        return {"model": model, "passed": False, "sec": dt, "issues": [type(exc).__name__]}
+    finally:
+        unload_ollama_model(model, chat_url)
+
+
+def _bench_single_ocr(model: str, img_b64: str, chat_url: str, timeout: float) -> dict:
+    t0 = time.perf_counter()
+    try:
+        text = call_ollama_ocr(model, img_b64, chat_url, timeout)
+        dt = round(time.perf_counter() - t0, 2)
+        passed = ("351" in text) and ("31" in text)
+        issues = [] if passed else ["beklenen_tutar_bulunamadi"]
+        return {"model": model, "passed": passed, "sec": dt, "issues": issues}
+    except Exception as exc:
+        dt = round(time.perf_counter() - t0, 2)
+        return {"model": model, "passed": False, "sec": dt, "issues": [type(exc).__name__]}
+    finally:
+        unload_ollama_model(model, chat_url)
+
+
+def _choose_selected_from_benchmark(
+    ocr_ranked: list[dict],
+    r1_ranked: list[dict],
+    vis_ranked: list[dict],
+) -> dict[str, str]:
+    best_ocr = ocr_ranked[0]["model"] if ocr_ranked else OLLAMA_OCR_DEFAULT_MODEL
+    best_r1 = r1_ranked[0]["model"] if r1_ranked else ROUND1_MODEL
+    best_vis = vis_ranked[0]["model"] if vis_ranked else ROUND2_VISION_MODEL
+    ocr_ok = bool(ocr_ranked and ocr_ranked[0]["passed"])
+    vis_ok = bool(vis_ranked and vis_ranked[0]["passed"])
+    r1_ok = bool(r1_ranked and r1_ranked[0]["passed"])
+
+    if is_paddle_cuda_available():
+        engine = "paddle"
+    elif vis_ok and (not ocr_ok or (r1_ok and vis_ranked[0]["sec"] < ocr_ranked[0]["sec"] + r1_ranked[0]["sec"])):
+        engine = "vision"
+    elif ocr_ok:
+        engine = "ollama-ocr"
+    else:
+        engine = "vision"
+    return {"ocr_engine": engine, "ocr_model": best_ocr, "r1_model": best_r1, "r2_model": best_vis}
+
+
+def _print_benchmark_section(title: str, entries: list[dict]) -> None:
+    if not entries:
+        return
+    print(f"\n  [{title}]")
+    for idx, e in enumerate(entries, 1):
+        status = "PASS" if e["passed"] else f"FAIL ({', '.join(e['issues'])})"
+        print(f"    {idx}. {e['model']:28s} {e['sec']:6.2f}s  {status}")
+
+
+def run_model_benchmark(
+    chat_url: str,
+    cfg: dict,
+    ranking_path: Path,
+    timeout: float = 90.0,
+) -> dict:
+    """Run a self-contained synthetic Turkish receipt benchmark and save winning model ranking."""
+    ocr_prompt, vision_prompt, schema = build_prompt_and_schema(cfg)
+    valid_rates = {int(r) for r in cfg["kdv_hesaplari"]}
+    installed = [str(m["name"]) for m in list_ollama_models(chat_url)]
+    if not installed:
+        raise SystemExit("HATA: Ollama sunucusuna ulaşılamadı veya kurulu model bulunamadı.")
+
+    gpu_mem_gb = detect_local_gpu_memory_gb()
+    cap_cache: dict[str, set[str]] = {}
+    img_b64 = _make_benchmark_receipt_b64()
+    print(f"Sentetik fiş testi başlıyor ({len(installed)} kurulu model)...", flush=True)
+
+    ocr_models = [m for m in installed if _is_ocr_model_name(m)]
+    llm_models = [m for m in installed if not _is_ocr_model_name(m) and not _is_embed_model_name(m)]
+    vis_models = [m for m in llm_models if _model_supports_vision(m, chat_url, cap_cache)]
+
+    ocr_ranked = _rank_benchmark_entries([_bench_single_ocr(m, img_b64, chat_url, timeout) for m in ocr_models])
+    r1_ranked = _rank_benchmark_entries(
+        [_bench_single_r1(m, ocr_prompt, schema, valid_rates, chat_url, timeout) for m in llm_models]
+    )
+    vis_ranked = _rank_benchmark_entries(
+        [_bench_single_vision(m, img_b64, vision_prompt, schema, valid_rates, chat_url, timeout) for m in vis_models]
+    )
+
+    selected = _choose_selected_from_benchmark(ocr_ranked, r1_ranked, vis_ranked)
+    ranking = {
+        "version": 1,
+        "updated_at": date.today().isoformat(),
+        "gpu_mem_gb": gpu_mem_gb,
+        "installed_models": installed,
+        "ocr_results": ocr_ranked,
+        "r1_results": r1_ranked,
+        "vision_results": vis_ranked,
+        "selected": selected,
+    }
+    save_model_ranking(ranking, ranking_path)
+
+    _print_benchmark_section("OCR", ocr_ranked)
+    _print_benchmark_section("Tur 1 (OCR -> JSON)", r1_ranked)
+    _print_benchmark_section("Vision (Görsel -> JSON)", vis_ranked)
+    print(
+        f"\nKaydedildi: {ranking_path}\n"
+        f"Önerilen: OCR={selected['ocr_engine']} ({selected['ocr_model']}) | "
+        f"Tur 1={selected['r1_model']} | Tur 2={selected['r2_model']}",
+        flush=True,
+    )
+    return ranking
+
+
 def select_runtime_models(
     r1_requested: str,
     r2_requested: str,
     ocr_engine_requested: str,
     ocr_model_requested: str,
     chat_url: str,
+    ranking: dict | None = None,
 ) -> dict[str, object]:
     """Select the best OCR engine and Ollama models available on the running machine."""
     models_meta = list_ollama_models(chat_url)
@@ -1000,9 +1225,33 @@ def select_runtime_models(
     gpu_mem_gb = detect_local_gpu_memory_gb()
     cap_cache: dict[str, set[str]] = {}
 
-    ocr_engine, ocr_model = _resolve_ocr_backend(ocr_engine_requested, ocr_model_requested, installed)
-    r1_model = _resolve_r1_model(r1_requested, installed, gpu_mem_gb)
-    r2_model = _resolve_r2_model(r2_requested, installed, chat_url, cap_cache)
+    rank_r1 = _pick_from_ranking(ranking, "r1_model", installed)
+    rank_r2 = _pick_from_ranking(ranking, "r2_model", installed)
+    rank_ocr = _pick_from_ranking(ranking, "ocr_model", installed)
+    rank_engine = (
+        str(ranking["selected"].get("ocr_engine", "")) if ranking and isinstance(ranking.get("selected"), dict) else ""
+    )
+
+    eff_r1 = r1_requested if r1_requested != "auto" else (rank_r1 or "auto")
+    eff_r2 = r2_requested if r2_requested != "auto" else (rank_r2 or "auto")
+    eff_ocr = ocr_model_requested if ocr_model_requested != "auto" else (rank_ocr or "auto")
+    eff_eng = ocr_engine_requested
+    if eff_eng == "auto" and rank_engine in OCR_ENGINE_CHOICES and rank_engine != "auto":
+        if rank_engine == "paddle" and is_paddle_cuda_available():
+            eff_eng = "paddle"
+        elif rank_engine == "ollama-ocr" and rank_ocr is not None:
+            eff_eng = "ollama-ocr"
+        elif rank_engine == "vision":
+            eff_eng = "vision"
+
+    ocr_engine, ocr_model = _resolve_ocr_backend(eff_eng, eff_ocr, installed)
+    r1_model = _resolve_r1_model(eff_r1, installed, gpu_mem_gb)
+    r2_model = _resolve_r2_model(eff_r2, installed, chat_url, cap_cache)
+    new_models = (
+        sorted(set(installed) - set(ranking.get("installed_models", [])))
+        if ranking and isinstance(ranking.get("installed_models"), list)
+        else []
+    )
     return {
         "ocr_engine": ocr_engine,
         "ocr_model": ocr_model,
@@ -1010,6 +1259,8 @@ def select_runtime_models(
         "r2_model": r2_model,
         "gpu_mem_gb": gpu_mem_gb,
         "installed_models": installed,
+        "new_models": new_models,
+        "ranking_used": ranking is not None,
     }
 
 
@@ -2237,6 +2488,23 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         action="store_true",
         help="Tespit edilen GPU belleğini, kurulu Ollama modellerini ve otomatik seçimi göster",
     )
+    p.add_argument(
+        "--benchmark",
+        "--rebenchmark",
+        dest="benchmark",
+        action="store_true",
+        help="Kurulu modelleri sentetik fişle test et ve en iyi sıralamayı JSON olarak kaydet",
+    )
+    p.add_argument(
+        "--ranking-file",
+        default=str(MODEL_RANKING_PATH),
+        help=f"Model sıralama JSON yolu (varsayılan: {MODEL_RANKING_PATH})",
+    )
+    p.add_argument(
+        "--no-benchmark",
+        action="store_true",
+        help="İlk çalıştırmadaki etkileşimli model testi önerisini atla",
+    )
     p.add_argument("--ollama-url", default=OLLAMA_CHAT_URL, help="Ollama API adresi")
     p.add_argument("--ocr-limit", type=int, default=1600, help="Tur 1 OCR max kenar piksel (varsayılan: 1600)")
     p.add_argument(
@@ -2268,28 +2536,40 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     p.add_argument("--no-advise", action="store_true", help="Sonunda AI olağandışı kalem danışma/düzeltme adımını atla")
     p.add_argument("--ocr-worker", action="store_true", help=argparse.SUPPRESS)
     args = p.parse_args(argv)
-    if not args.ocr_worker and not args.init_config and not args.list_models and not args.from_json and not args.inputs:
+    if (
+        not args.ocr_worker
+        and not args.init_config
+        and not args.list_models
+        and not args.benchmark
+        and not args.from_json
+        and not args.inputs
+    ):
         p.error("En az bir girdi (PDF, görsel, klasör veya .zip) ya da --from-json belirtin.")
     return args
 
 
-def _print_detected_models(selected: dict[str, object]) -> None:
+def _print_detected_models(selected: dict[str, object], ranking_path: Path) -> None:
     mem = selected["gpu_mem_gb"]
     mem_str = f"{mem:.1f} GiB" if isinstance(mem, float) else "bilinmiyor"
     print(f"GPU bellek: {mem_str}")
     print(f"Kurulu Ollama modelleri ({len(selected['installed_models'])}): {', '.join(selected['installed_models'])}")
+    print(f"Kayıtlı sıralama   : {ranking_path} ({'aktif' if selected.get('ranking_used') else 'yok'})")
     print(f"Seçilen OCR motoru : {selected['ocr_engine']} (model: {selected['ocr_model']})")
     print(f"Seçilen Tur 1 LLM  : {selected['r1_model']}")
     print(f"Seçilen Tur 2 Vis  : {selected['r2_model']}")
+    new_models = selected.get("new_models") or []
+    if new_models:
+        print(f"Yeni model(ler) tespit edildi ({', '.join(new_models)}); yenilemek için: fis2luca --benchmark")
 
 
-def _apply_runtime_selection(args: argparse.Namespace) -> dict[str, object]:
+def _apply_runtime_selection(args: argparse.Namespace, ranking: dict | None) -> dict[str, object]:
     selected = select_runtime_models(
         args.r1_model,
         args.r2_model,
         args.ocr_engine,
         args.ocr_model,
         args.ollama_url,
+        ranking=ranking,
     )
     args.ocr_engine = str(selected["ocr_engine"])
     args.ocr_model = str(selected["ocr_model"])
@@ -2298,6 +2578,26 @@ def _apply_runtime_selection(args: argparse.Namespace) -> dict[str, object]:
     if args.ocr_timeout is None:
         args.ocr_timeout = 45.0 if args.ocr_engine == "ollama-ocr" else 6.0
     return selected
+
+
+def _maybe_run_intro_benchmark(args: argparse.Namespace, cfg: dict, ranking_path: Path) -> dict | None:
+    ranking = load_model_ranking(ranking_path)
+    if args.benchmark:
+        return run_model_benchmark(args.ollama_url, cfg, ranking_path)
+    if ranking is not None or args.no_benchmark or args.list_models or args.from_json:
+        return ranking
+    if sys.stdin.isatty() and (args.r1_model == "auto" or args.r2_model == "auto"):
+        ans = (
+            input(
+                "\nBu PC'de kayıtlı model sıralaması yok. İlk kurulum testi "
+                "(sentetik fiş ile hızlı doğruluk/hız testi) çalıştırılsın mı? [e/H]: "
+            )
+            .strip()
+            .lower()
+        )
+        if ans in {"e", "evet", "y", "yes"}:
+            return run_model_benchmark(args.ollama_url, cfg, ranking_path)
+    return ranking
 
 
 def _run_round1_for_engine(
@@ -2326,6 +2626,13 @@ def _run_round1_for_engine(
     return [], [(doc, "OCR motoru yok — doğrudan Tur 2 Vision ile işleniyor") for doc in docs]
 
 
+def _unload_unused_ollama_models(args: argparse.Namespace) -> None:
+    keep_model = args.ocr_model if args.ocr_engine == "ollama-ocr" else ""
+    for loaded in list_loaded_ollama_models(args.ollama_url):
+        if loaded != keep_model:
+            unload_ollama_model(loaded, args.ollama_url)
+
+
 def main(argv: list[str]) -> int:
     args = parse_args(argv)
     if args.ocr_worker:
@@ -2338,12 +2645,23 @@ def main(argv: list[str]) -> int:
         print(f"OK  Örnek şirket yapılandırması oluşturuldu: {target}")
         return 0
 
-    selected = _apply_runtime_selection(args)
-    if args.list_models:
-        _print_detected_models(selected)
+    cfg = load_config(args.config)
+    ranking_path = Path(args.ranking_file).expanduser().resolve()
+    ranking = _maybe_run_intro_benchmark(args, cfg, ranking_path)
+    if args.benchmark:
         return 0
 
-    cfg = load_config(args.config)
+    selected = _apply_runtime_selection(args, ranking)
+    if args.list_models:
+        _print_detected_models(selected, ranking_path)
+        return 0
+    if selected.get("new_models"):
+        print(
+            f"İpucu: Yeni model(ler) tespit edildi ({', '.join(selected['new_models'])}); "
+            "sıralamayı güncellemek için: fis2luca --benchmark",
+            flush=True,
+        )
+
     ocr_prompt, vision_bottom_prompt, schema = build_prompt_and_schema(cfg)
     valid_rates = {int(r) for r in cfg["kdv_hesaplari"]}
     manual_docs: list[dict] = []
@@ -2365,11 +2683,7 @@ def main(argv: list[str]) -> int:
                 flush=True,
             )
 
-            # Release only resident Ollama models that aren't about to be used (avoids wasted reloads)
-            keep_model = args.ocr_model if args.ocr_engine == "ollama-ocr" else ""
-            for loaded in list_loaded_ollama_models(args.ollama_url):
-                if loaded != keep_model:
-                    unload_ollama_model(loaded, args.ollama_url)
+            _unload_unused_ollama_models(args)
 
             ocr_passed, skipped_ocr = _run_round1_for_engine(docs, work_dir, args)
             hints_by_file = {
