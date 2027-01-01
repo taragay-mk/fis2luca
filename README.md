@@ -1,7 +1,7 @@
 # Luca Fiş Aktarım – Devir Dosyası
 **Skill / Araç:** `fis-to-luca-masraf-beyani` v1.8
-**Son güncelleme:** 2026-12-17
-**Durum:** Aktif, GPU-only iki turlu triyaj, deterministik KDV uzlaştırma & AI kategori danışmanı doğrulandı
+**Son güncelleme:** 2027-01-01
+**Durum:** Aktif, donanıma uyumlu (CUDA / Vulkan / Ollama) iki turlu triyaj, deterministik KDV uzlaştırma & AI kategori danışmanı doğrulandı
 
 ## 1. Amaç
 PDF/görsel POS ve ÖKC fişleri ile e-Arşiv faturalarından GPU hızlandırmalı yerel OCR + LLM triyajıyla Luca "Fiş Aktarım Şablon" formatında **özet masraf beyanı xlsx** üretmek.
@@ -104,20 +104,23 @@ Farklı şirketler, alt hesap kodları, yeni gider türleri (ör. akaryakıt, ka
 
 ## 7. İşleme ve İki Turlu GPU Triyaj Kuralları
 - **İç içe klasör ve zip desteği:** Klasörler, alt klasörler ve en fazla 1 düzey iç içe `.zip` arşivleri (`zip` içinde `zip`, daha derine inmeden; `__MACOSX` ve `._*` dosyaları atlanarak) otomatik açılır.
-- **GPU-only mimari (RTX 3050 6 GB):** Tur 1 öncesinde Ollama modelleri VRAM'den indirilir; `paddlepaddle-gpu` (`PP-OCRv6`) alt süreçte çalışır ve çıkarken VRAM'i %100 boşaltır. Tüm aşamalarda yerleşik `tqdm`-stili ilerleme çubuğu (`%`, geçen/kalan süre, hız) gösterilir.
+- **Donanıma uyumlu GPU mimarisi:** Tur 1 öncesinde Ollama modelleri VRAM'den indirilir; `--ocr-engine auto` CUDA varsa `paddlepaddle-gpu` (`PP-OCRv6`), yoksa kurulu Ollama OCR modelini (ör. `glm-ocr`), o da yoksa doğrudan Vision LLM'i seçer. `--r1-model auto` ve `--r2-model auto` kurulu Ollama modellerini ve GPU belleğini (`/sys/class/drm` veya `nvidia-smi`) tespit edip en uygun modelleri otomatik seçer. Tüm aşamalarda yerleşik `tqdm`-stili ilerleme çubuğu (`%`, geçen/kalan süre, hız) gösterilir.
 - **Tur 1 (Hızlı Geçiş):**
-  - Genişlik normalize PDF render (`min_width=1100`, `max_dpi=220`) + `PP-OCRv6` (`--ocr-limit 1600`, `--ocr-timeout 6.0s`) + `gemma4:e4b` (GPU metin modu, `--r1-llm-timeout 30s`, uzun fişler için dinamik `num_ctx=8192`).
+  - CUDA varsa genişlik normalize PDF render (`min_width=1100`, `max_dpi=220`) + `PP-OCRv6` (`--ocr-limit 1600`, `--ocr-timeout 6.0s`); Vulkan/non-CUDA sistemlerde Ollama OCR (`glm-ocr`, varsayılan `--ocr-timeout 45.0s`) çalışır.
+  - Seçilen Tur 1 LLM (6 GB gibi küçük GPU'larda `gemma4:e4b`, daha yüksek bellekte `gemma4:12b` → `qwen3.5:9b` → `qwen2.5:7b` öncelikli) JSON şemalı olarak fişi ayrıştırır.
   - **Deterministik KDV uzlaştırma (`reconcile_slip`) & ÖKC tespiti:** `gross_total` ve `kdv_total` doğrulandığında LLM'in zihinsel KDV hesaplama hataları, POS satırlarındaki `%` OCR kaymaları (`801/901/201 -> %01`, `810/910/x10 -> %10`, `820/920 -> %20`) ve tek oranlı KDV oranı sapmaları anında düzeltilir. `EKÜ NO` / `Z NO` içeren klasik ÖKC fişlerinin yanlışlıkla `EA-` işaretlenmesi engellenir.
   - `--round2 skip` (veya `--r1-retry`) kullanılmadıkça yavaş `think=True` tekrar denemesi atlanıp doğrudan Tur 2 Vision'a aktarılır.
 - **Tur 2 (Vision Yedek Aşaması):**
   - Tur 1'de düşük kaliteli/hatalı kalan belgeler için kullanıcıya sorulur (`--round2 ask|auto|skip`).
-  - Onaylanırsa `gemma4:e4b` VRAM'den indirilir; PDF'ler `max_width=1600` (25 MP üst sınır, 100 MP uyarısı yok) ile render edilir, yalnızca KDV özet veya ürün satırları bölgesi kırpılıp (düşük güvenli taramalarda kontrast artırmalı) `qwen3.5-9b-uncensored` Vision (`--r2-timeout 45s`) modeline verilir.
+  - Onaylanırsa Tur 1 modeli VRAM'den indirilir; PDF'ler `max_width=1600` (25 MP üst sınır, 100 MP uyarısı yok) ile render edilir. Tur 1 OCR metni varsa yalnızca KDV özet/ürün bölgesi kırpılır (düşük güvenli taramalarda kontrast artırmalı); OCR metni yoksa **tüm fiş** gönderilip üst bilgiler de görselden okunur (`--r2-model auto`, öncelik: `qwen3-vl:8b` → `qwen3.5:9b` → `qwen3.5-9b-uncensored:latest` → `gemma4:12b` → `gemma4:e4b`, `--r2-timeout 45s`).
 - **Mükerrer kontrolü & JSON koruması:** Yan `.json` dosyası mükerrer kontrolünden önce kaydedilir. `Fiş No + Tarih + Tutar` eşleşmesinde etkileşimli olarak çıkarılabilir (`c`), dahil edilebilir (`d`) veya `--dedupe` / `--allow-duplicates` ile doğrudan işlenebilir.
 - **AI Olağandışı Kalem Danışmanı & Etkileşimli Düzeltme:** Excel/JSON üretildikten sonra yerel AI olağandışı/belirsiz giderleri (örn. akaryakıt istasyonundan gıda dışı ürün, eczane/hediyelik vb.) not ve alternatif önerileriyle listeler. Etkileşimli terminalde `19=yemek_ikram`, `22 sil` veya serbest Türkçe/İngilizce talimatla anında kategori güncelleyip `.xlsx`/`.json` yeniden üretilebilir (`--no-advise` ile atlanabilir).
 
 ## 8. Kurulum (Linux & Windows 11)
 
-> **Donanım Gereksinimi:** NVIDIA GPU (en az 6 GB VRAM, CUDA 13 uyumlu güncel sürücü). Script GPU-only `paddlepaddle-gpu` ve yerel Ollama kullanır.
+> **Donanım Gereksinimi:** Yerel Ollama çalışabilen herhangi bir GPU/APU:
+> - **NVIDIA CUDA (6 GB+ VRAM):** `paddlepaddle-gpu` (`PP-OCRv6`) + Ollama modelleri otomatik seçilir.
+> - **AMD Vulkan / iGPU (ör. Radeon 780M, 16–26 GB paylaşımlı bellek):** `glm-ocr` (Ollama OCR) + büyük Ollama modelleri (`gemma4:12b`, `qwen3-vl:8b`, `qwen3.5:9b`) otomatik seçilir; Paddle/CUDA gerekmez.
 
 ### 1) Sistem Araçları (`git`, `uv`, `Ollama`)
 
@@ -154,22 +157,30 @@ cd fis2luca
 ---
 
 ### 3) Yerel Ollama Modellerini İndirin
-Ollama'nın çalıştığından emin olun (Linux'ta `ollama serve`, Windows'ta Ollama masaüstü uygulaması açık olmalı):
+Ollama'nın çalıştığından emin olun (Linux'ta `ollama serve`, Windows'ta Ollama masaüstü uygulaması açık olmalı). Araç kurulu modelleri otomatik seçer:
 
 ```bash
-# Tur 1 (Hızlı ayrıştırma — zorunlu):
-ollama pull gemma4:e4b
+# Yüksek bellekli AMD/Vulkan veya GPU sistemler (önerilen):
+ollama pull glm-ocr        # OCR motoru (CUDA/Paddle gerektirmez)
+ollama pull gemma4:12b     # Tur 1 ayrıştırma
+ollama pull qwen3-vl:8b    # Tur 2 Vision (alternatif: qwen3.5:9b)
 
-# Tur 2 (Düşük kaliteli belgeler için Vision — önerilen):
-ollama pull qwen3.5:9b
+# 6 GB VRAM (ör. RTX 3050) sistemler:
+ollama pull gemma4:e4b     # Tur 1 ayrıştırma
+ollama pull qwen3.5:9b     # Tur 2 Vision (veya --r2-model ile özel etiket)
 ```
-*(Not: Varsayılan Tur 2 etiketi `qwen3.5-9b-uncensored:latest` yerine resmi `qwen3.5:9b` kullanmak için komut satırında `--r2-model qwen3.5:9b` verin; ya da Hugging Face GGUF kullanıyorsanız `ollama cp` ile `qwen3.5-9b-uncensored:latest` etiketi oluşturun.)*
+
+Kurulu modellerin nasıl eşleştiğini görmek için:
+```bash
+uv run python fis_to_luca.py --list-models
+```
 
 ---
 
-### 4) OCR (`PP-OCRv6`) ve Python Bağımlılıkları
-* **Python paketleri:** `fis_to_luca.py` içinde `uv` (PEP 723) bağımlılıkları tanımlıdır; `pip install` gerekmez. İlk çalıştırmada `uv` otomatik olarak Python 3.12 ortamını, `paddlepaddle-gpu` (`cu130`) ve `paddleocr` paketlerini indirip kurar.
-* **OCR modelleri:** İlk çalıştırmada PaddleOCR modelleri otomatik indirilir. Türkçe (`ç, ğ, ı, İ, ö, ş, ü, ₺`) fişlerde en yüksek hız/kalite için `PP-OCRv6_medium` modellerini önceden indirebilirsiniz:
+### 4) OCR (`PP-OCRv6` — yalnızca CUDA sistemler) ve Python Bağımlılıkları
+* **Python paketleri (non-CUDA / genel kullanım):** `uv sync --frozen` ile proje `.venv`'ini kurun ve `uv run python fis_to_luca.py` ile çalıştırın.
+* **Python paketleri (CUDA + `PP-OCRv6`):** `./fis_to_luca.py` (PEP 723) ilk çalıştırmada Python 3.12, `paddlepaddle-gpu` (`cu130`) ve `paddleocr` paketlerini otomatik indirir.
+* **OCR modelleri (yalnızca PaddleOCR kullanan CUDA sistemler):** Türkçe (`ç, ğ, ı, İ, ö, ş, ü, ₺`) fişlerde en yüksek hız/kalite için `PP-OCRv6_medium` modellerini önceden indirebilirsiniz:
 
 **Linux / macOS:**
 ```bash
