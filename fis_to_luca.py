@@ -84,9 +84,10 @@ OCR_ENGINE_CHOICES = ("auto", "paddle", "ollama-ocr", "vision")
 SMALL_VRAM_CUTOFF_GB = 10.0
 UNIFIED_RAM_OS_RESERVE_GB = 10.0
 ROUND1_MODEL_PREFERENCES_LARGE = (
+    "gemma4:12b",
+    "qwen3:30b-a3b-instruct-ud-q3kxl",
     "qwen3:30b-a3b",
     "gemma4:26b",
-    "gemma4:12b",
     "qwen3.5:9b",
     "gemma4:e4b",
     "qwen2.5:7b",
@@ -99,8 +100,8 @@ ROUND1_MODEL_PREFERENCES_SMALL = (
     "gemma4:12b",
 )
 ROUND2_VISION_PREFERENCES = (
-    "gemma4:26b",
     "gemma4:12b",
+    "gemma4:26b",
     "qwen3.5:9b",
     "qwen3.5-9b-uncensored:latest",
     "gemma4:e4b",
@@ -841,23 +842,45 @@ def _is_embed_model_name(name: str) -> bool:
     return "embed" in low or "bge-" in low or "nomic" in low
 
 
-def _read_amd_sysfs_memory_gb() -> float | None:
-    """Sum VRAM and GTT totals across AMD DRM devices (covers iGPU/Vulkan APUs)."""
-    drm_root = Path("/sys/class/drm")
+def _read_ttm_gtt_limit_bytes(
+    ttm_pages_limit_path: Path = Path("/sys/module/ttm/parameters/pages_limit"),
+) -> int | None:
+    """Return kernel TTM GTT limit in bytes when exposed on Linux."""
+    if not ttm_pages_limit_path.is_file():
+        return None
+    with contextlib.suppress(OSError, ValueError):
+        pages = int(ttm_pages_limit_path.read_text(encoding="utf-8").strip())
+        if pages > 0:
+            page_size = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
+            return pages * int(page_size)
+    return None
+
+
+def _read_amd_sysfs_memory_gb(
+    drm_root: Path = Path("/sys/class/drm"),
+    ttm_pages_limit_path: Path = Path("/sys/module/ttm/parameters/pages_limit"),
+) -> float | None:
+    """Sum VRAM and effective GTT (capped by ttm.pages_limit) across AMD DRM devices."""
     if not drm_root.exists():
         return None
+    ttm_limit = _read_ttm_gtt_limit_bytes(ttm_pages_limit_path)
     best = 0
     for card in drm_root.glob("card*/device"):
-        vram_file = card / "mem_info_vram_total"
-        gtt_file = card / "mem_info_gtt_total"
-        total = 0
-        for fp in (vram_file, gtt_file):
-            if fp.is_file():
-                with contextlib.suppress(OSError, ValueError):
-                    total += int(fp.read_text(encoding="utf-8").strip())
-        if total > best:
-            best = total
+        vram = _read_sysfs_int(card / "mem_info_vram_total")
+        gtt = _read_sysfs_int(card / "mem_info_gtt_total")
+        if ttm_limit is not None and gtt > ttm_limit:
+            gtt = ttm_limit
+        if vram + gtt > best:
+            best = vram + gtt
     return round(best / (1024**3), 2) if best > 0 else None
+
+
+def _read_sysfs_int(path: Path) -> int:
+    if not path.is_file():
+        return 0
+    with contextlib.suppress(OSError, ValueError):
+        return max(0, int(path.read_text(encoding="utf-8").strip()))
+    return 0
 
 
 def _read_nvidia_memory_gb() -> float | None:
@@ -2075,7 +2098,8 @@ def run_round2_vision_stage(
         f"\n[TUR 2: 300 DPI Alt-Toplam Kırpımı + {args.r2_model} Vision (GPU, max {args.r2_timeout:.0f}s/belge)]",
         flush=True,
     )
-    unload_ollama_model(args.r1_model, args.ollama_url)
+    if args.r1_model != args.r2_model:
+        unload_ollama_model(args.r1_model, args.ollama_url)
 
     recovered: list[dict] = []
     manual_docs: list[dict] = []
@@ -2587,6 +2611,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     p.add_argument("--date", help="Fiş/Evrak tarihi GG.AA.YYYY")
     p.add_argument("--allow-duplicates", action="store_true", help="Mükerrer uyarısında durmadan devam et")
     p.add_argument("--dedupe", action="store_true", help="Mükerrer fişleri otomatik çıkarıp devam et")
+    p.add_argument(
+        "--vision-first",
+        action="store_true",
+        help="Önce doğrudan Vision çalıştır, yalnızca başarısız belgeleri OCR -> Tur 1 LLM ile yeniden dene",
+    )
     p.add_argument("--no-advise", action="store_true", help="Sonunda AI olağandışı kalem danışma/düzeltme adımını atla")
     p.add_argument("--ocr-worker", action="store_true", help=argparse.SUPPRESS)
     args = p.parse_args(argv)
@@ -2681,10 +2710,104 @@ def _run_round1_for_engine(
 
 
 def _unload_unused_ollama_models(args: argparse.Namespace) -> None:
-    keep_model = args.ocr_model if args.ocr_engine == "ollama-ocr" else ""
+    keep_model = (
+        args.r2_model
+        if getattr(args, "vision_first", False)
+        else (args.ocr_model if args.ocr_engine == "ollama-ocr" else "")
+    )
     for loaded in list_loaded_ollama_models(args.ollama_url):
         if loaded != keep_model:
             unload_ollama_model(loaded, args.ollama_url)
+
+
+def _merge_vision_first_manual(
+    vision_manual: list[dict],
+    recovered_labels: set[str],
+    skip_reasons: dict[str, str],
+) -> list[dict]:
+    final_manual: list[dict] = []
+    for entry in vision_manual:
+        fname = entry.get("file")
+        if fname in recovered_labels:
+            continue
+        if fname in skip_reasons:
+            updated = dict(entry)
+            updated["reason"] = f"{entry.get('reason', '')} | OCR/Tur1: {skip_reasons[fname]}".strip(" |")
+            final_manual.append(updated)
+        else:
+            final_manual.append(entry)
+    return final_manual
+
+
+def _run_vision_first_pipeline(
+    docs: list[dict],
+    work_dir: Path,
+    ocr_prompt: str,
+    vision_bottom_prompt: str,
+    schema: dict,
+    valid_rates: set[int],
+    args: argparse.Namespace,
+) -> tuple[list[dict], list[dict], dict[str, str]]:
+    """Run direct Vision first, falling back to OCR -> R1 LLM only for failed docs."""
+    docs_by_label = {doc["label"]: doc for doc in docs}
+    items, vision_manual = run_round2_vision_stage(
+        [(doc, "vision-first") for doc in docs], work_dir, vision_bottom_prompt, schema, valid_rates, args
+    )
+    if args.r2_model != args.r1_model and args.r2_model != args.ocr_model:
+        unload_ollama_model(args.r2_model, args.ollama_url)
+    fallback_docs = [docs_by_label[m["file"]] for m in vision_manual if m.get("file") in docs_by_label]
+    if not fallback_docs:
+        return items, vision_manual, {}
+
+    print(
+        f"\n[GERİ DÜŞÜŞ: {len(fallback_docs)} belge OCR -> Tur 1 LLM ile yeniden deneniyor]",
+        flush=True,
+    )
+    ocr_passed, skipped_ocr = _run_round1_for_engine(fallback_docs, work_dir, args)
+    hints_by_file = {
+        doc["label"]: build_item_hint(doc.get("ocr_text", "")) for doc in ocr_passed if doc.get("ocr_text")
+    }
+    recovered_llm, skipped_llm = run_round1_llm_stage(ocr_passed, ocr_prompt, schema, valid_rates, args)
+    items.extend(recovered_llm)
+    recovered_labels = {str(it.get("_file")) for it in recovered_llm}
+    skip_reasons = {doc["label"]: reason for doc, reason in skipped_ocr + skipped_llm}
+    final_manual = _merge_vision_first_manual(vision_manual, recovered_labels, skip_reasons)
+    unload_ollama_model(args.r1_model, args.ollama_url)
+    return items, final_manual, hints_by_file
+
+
+def _run_standard_pipeline(
+    docs: list[dict],
+    work_dir: Path,
+    ocr_prompt: str,
+    vision_bottom_prompt: str,
+    schema: dict,
+    valid_rates: set[int],
+    args: argparse.Namespace,
+) -> tuple[list[dict], list[dict], dict[str, str]]:
+    t_r1 = time.perf_counter()
+    ocr_passed, skipped_ocr = _run_round1_for_engine(docs, work_dir, args)
+    hints_by_file = {doc["label"]: build_item_hint(doc.get("ocr_text", "")) for doc in docs if doc.get("ocr_text")}
+    items, skipped_llm = run_round1_llm_stage(ocr_passed, ocr_prompt, schema, valid_rates, args)
+    skipped_docs = skipped_ocr + skipped_llm
+    print(
+        f"\nTur 1 tamamlandı: {len(items)}/{len(docs)} belge OK ({time.perf_counter() - t_r1:.1f}s).",
+        flush=True,
+    )
+
+    if not skipped_docs:
+        return items, [], hints_by_file
+    print("\n=== DÜŞÜK KALİTE / ATLANAN BELGELER (Personel Uyarı Listesi) ===")
+    for doc, reason in skipped_docs:
+        print(f"  ! {doc['label']}: {reason}")
+    if args.ocr_engine == "vision" or should_run_round2(skipped_docs, args):
+        recovered, manual_docs = run_round2_vision_stage(
+            skipped_docs, work_dir, vision_bottom_prompt, schema, valid_rates, args
+        )
+        items.extend(recovered)
+        unload_ollama_model(args.r2_model, args.ollama_url)
+        return items, manual_docs, hints_by_file
+    return items, [{"file": doc["label"], "reason": reason} for doc, reason in skipped_docs], hints_by_file
 
 
 def main(argv: list[str]) -> int:
@@ -2729,39 +2852,23 @@ def main(argv: list[str]) -> int:
         with tempfile.TemporaryDirectory(prefix="fis_luca_") as tmp:
             work_dir = Path(tmp)
             docs = collect_documents(input_paths, work_dir, dpi=80)
-            t_r1 = time.perf_counter()
             ocr_label = f"ollama:{args.ocr_model}" if args.ocr_engine == "ollama-ocr" else args.ocr_engine
-            print(
-                f"Firma: {cfg['firma_adi']} | {len(docs)} belge | "
-                f"[OCR: {ocr_label} -> Tur 1: {args.r1_model} -> Tur 2: {args.r2_model}]",
-                flush=True,
+            mode_label = (
+                f"Vision:{args.r2_model} -> Yedek OCR:{ocr_label} -> {args.r1_model}"
+                if args.vision_first and args.ocr_engine != "vision"
+                else f"OCR: {ocr_label} -> Tur 1: {args.r1_model} -> Tur 2: {args.r2_model}"
             )
+            print(f"Firma: {cfg['firma_adi']} | {len(docs)} belge | [{mode_label}]", flush=True)
 
             _unload_unused_ollama_models(args)
-
-            ocr_passed, skipped_ocr = _run_round1_for_engine(docs, work_dir, args)
-            hints_by_file = {
-                doc["label"]: build_item_hint(doc.get("ocr_text", "")) for doc in docs if doc.get("ocr_text")
-            }
-            items, skipped_llm = run_round1_llm_stage(ocr_passed, ocr_prompt, schema, valid_rates, args)
-            skipped_docs = skipped_ocr + skipped_llm
-            print(
-                f"\nTur 1 tamamlandı: {len(items)}/{len(docs)} belge OK ({time.perf_counter() - t_r1:.1f}s).",
-                flush=True,
-            )
-
-            if skipped_docs:
-                print("\n=== DÜŞÜK KALİTE / ATLANAN BELGELER (Personel Uyarı Listesi) ===")
-                for doc, reason in skipped_docs:
-                    print(f"  ! {doc['label']}: {reason}")
-                if args.ocr_engine == "vision" or should_run_round2(skipped_docs, args):
-                    recovered, manual_docs = run_round2_vision_stage(
-                        skipped_docs, work_dir, vision_bottom_prompt, schema, valid_rates, args
-                    )
-                    items.extend(recovered)
-                    unload_ollama_model(args.r2_model, args.ollama_url)
-                else:
-                    manual_docs = [{"file": doc["label"], "reason": reason} for doc, reason in skipped_docs]
+            if args.vision_first and args.ocr_engine != "vision":
+                items, manual_docs, hints_by_file = _run_vision_first_pipeline(
+                    docs, work_dir, ocr_prompt, vision_bottom_prompt, schema, valid_rates, args
+                )
+            else:
+                items, manual_docs, hints_by_file = _run_standard_pipeline(
+                    docs, work_dir, ocr_prompt, vision_bottom_prompt, schema, valid_rates, args
+                )
 
     export_outputs(items, manual_docs, cfg, args)
     if not args.no_advise and items:
