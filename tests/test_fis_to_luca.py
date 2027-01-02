@@ -858,3 +858,88 @@ def test_vision_first_pipeline_falls_back_only_for_misses(tmp_path: Path, monkey
     assert len(manual) == 1 and manual[0]["file"] == "bad.pdf"
     assert "empty ocr" in manual[0]["reason"]
     assert "miss.pdf" in hints
+
+
+def test_dec_rejects_non_finite_and_bool() -> None:
+    import pytest
+
+    for bad in ("NaN", "Infinity", "-Inf", float("nan"), float("inf"), True, False, None, "abc"):
+        with pytest.raises(ValueError, match="parasal değer"):
+            fl.dec(bad)
+
+
+def test_write_xlsx_uses_string_datatype_without_visible_quote(tmp_path: Path) -> None:
+    import openpyxl
+
+    out_xlsx = tmp_path / "safe.xlsx"
+    row = {c: "-" for c in fl.COLS}
+    row["Fiş Açıklama"] = "=SUM(A1:A2)"
+    row["Detay Açıklama"] = "@cmd"
+    row["Borç"] = Decimal("100.00")
+    row["Alacak"] = Decimal("100.00")
+    row["Evrak No"] = 1
+    row["Miktar"] = None
+    row["Kur"] = None
+    row["Döviz Tutar"] = None
+    fl.write_xlsx([row], out_xlsx)
+
+    wb = openpyxl.load_workbook(out_xlsx, data_only=False)
+    try:
+        ws = wb["Fiş Aktarım Şablon"]
+        assert ws["C2"].value == "=SUM(A1:A2)"
+        assert ws["C2"].data_type == "s"
+        assert ws["G2"].value == "@cmd"
+        assert ws["G2"].data_type == "s"
+        assert ws["A2"].value == "-"
+        assert ws["A2"].data_type == "s"
+        assert ws["H2"].value == 100.0
+    finally:
+        wb.close()
+
+    assert fl._safe_xlsx_value("-") == "-"
+
+
+def test_safe_extract_zip_blocks_forged_size_bomb_and_traversal(tmp_path: Path, monkeypatch) -> None:
+    bomb = tmp_path / "bomb.zip"
+    with zipfile.ZipFile(bomb, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("big.txt", b"A" * 4096)
+    monkeypatch.setattr(fl, "MAX_ZIP_TOTAL_BYTES", 512)
+    out_dir = tmp_path / "unzip_bomb"
+    out_dir.mkdir()
+    assert fl._safe_extract_zip(bomb, out_dir) is False
+    assert not (out_dir / "big.txt").exists()
+
+    monkeypatch.undo()
+    trav = tmp_path / "trav.zip"
+    with zipfile.ZipFile(trav, "w") as zf:
+        zf.writestr("../escape.txt", b"bad")
+        zf.writestr("/abs.txt", b"bad")
+        zf.writestr("ok.txt", b"good")
+    out_trav = tmp_path / "unzip_trav"
+    out_trav.mkdir()
+    assert fl._safe_extract_zip(trav, out_trav) is True
+    assert not (tmp_path / "escape.txt").exists()
+    assert (out_trav / "ok.txt").read_bytes() == b"good"
+
+
+def test_cli_validation_and_eof_input(tmp_path: Path, monkeypatch) -> None:
+    import pytest
+
+    with pytest.raises(SystemExit) as exc_info:
+        fl.parse_args(["--ocr-limit", "0", "dummy.pdf"])
+    assert exc_info.value.code == 2
+
+    with pytest.raises(SystemExit) as exc_info2:
+        fl.parse_args(["--r1-llm-timeout", "-1", "dummy.pdf"])
+    assert exc_info2.value.code == 2
+
+    bad_json = tmp_path / "bad.json"
+    bad_json.write_text("{not-json", encoding="utf-8")
+    with pytest.raises(SystemExit, match="JSON dosyası okunamadı"):
+        fl.main(["--from-json", str(bad_json), "--no-advise", "--no-benchmark"])
+
+    def raise_eof(_prompt: str) -> str:
+        raise EOFError
+
+    monkeypatch.setattr("builtins.input", raise_eof)
+    assert fl._safe_input("prompt: ") == ""

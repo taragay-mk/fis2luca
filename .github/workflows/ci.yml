@@ -6,9 +6,16 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
-  lint-and-test:
+  lint-and-test-matrix:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13"]
     steps:
       - uses: actions/checkout@v4
 
@@ -17,17 +24,27 @@ jobs:
         with:
           enable-cache: true
 
-      - name: Set up Python 3.12
-        run: uv python install 3.12
+      - name: Set up Python ${{ matrix.python-version }}
+        run: uv python install ${{ matrix.python-version }}
 
       - name: Install dependencies
-        run: uv sync --frozen --extra dev
+        run: uv sync --locked --extra dev --python ${{ matrix.python-version }}
 
       - name: Ruff lint
-        run: uv run ruff check fis_to_luca.py tests
+        run: uv run --no-sync ruff check fis_to_luca.py tests
 
       - name: Ruff format check
-        run: uv run ruff format --check fis_to_luca.py tests
+        run: uv run --no-sync ruff format --check fis_to_luca.py tests
 
       - name: Pytest
-        run: uv run pytest -v tests
+        run: uv run --no-sync pytest -v tests
+
+  lint-and-test:
+    runs-on: ubuntu-latest
+    if: always()
+    needs: [lint-and-test-matrix]
+    steps:
+      - name: Verify matrix result
+        env:
+          MATRIX_RESULT: ${{ needs.lint-and-test-matrix.result }}
+        run: test "$MATRIX_RESULT" = "success"

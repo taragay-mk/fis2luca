@@ -49,6 +49,7 @@ import threading
 import time
 import unicodedata
 import zipfile
+import zlib
 from collections import defaultdict, deque
 from datetime import date
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
@@ -185,6 +186,7 @@ DEFAULT_CONFIG: dict = {
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
 MAX_ZIP_ENTRIES = 2000
 MAX_ZIP_TOTAL_BYTES = 512 * 1024 * 1024
+MAX_TOTAL_ZIPS = 100
 SUMMARY_KEYWORDS = ("toplam", "topkd", "topkdv", "topknv", "genel top", "kdv tutar", "matrah")
 TABLE_KEYWORDS = ("matrah", "kdv tutar", "kdv %")
 OCR_RATE_MAP: dict[str, int] = {
@@ -210,8 +212,16 @@ OCR_RATE_MAP: dict[str, int] = {
 
 
 def dec(v: object) -> Decimal:
-    """Round any numeric input to 2 decimal places using HALF_UP."""
-    return Decimal(str(v)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    """Round any finite numeric input to 2 decimal places using HALF_UP."""
+    if isinstance(v, bool) or v is None:
+        raise ValueError(f"Geçersiz parasal değer: {v!r}")
+    try:
+        d = Decimal(str(v))
+    except (InvalidOperation, ValueError, TypeError) as exc:
+        raise ValueError(f"Geçersiz parasal değer: {v!r}") from exc
+    if not d.is_finite():
+        raise ValueError(f"Sonlu olmayan parasal değer: {v!r}")
+    return d.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
 
 def _safe_dec(v: object) -> Decimal | None:
@@ -675,7 +685,7 @@ def render_pdf_to_pngs(
 
 
 def _safe_extract_zip(target: Path, unzip_dir: Path) -> bool:
-    """Safely extract zip contents with symlink rejection, path checks, and size/count limits."""
+    """Safely extract zip contents with symlink rejection, path checks, and real-byte limits."""
     root = unzip_dir.resolve()
     total_bytes = 0
     count = 0
@@ -687,11 +697,14 @@ def _safe_extract_zip(target: Path, unzip_dir: Path) -> bool:
                 if ((info.external_attr >> 16) & 0o170000) == 0o120000:
                     continue
                 rel = Path(info.filename)
+                if rel.is_absolute() or ".." in rel.parts:
+                    continue
                 if "__MACOSX" in rel.parts or rel.name.startswith("._"):
                     continue
+                if info.file_size < 0:
+                    continue
                 count += 1
-                total_bytes += info.file_size
-                if count > MAX_ZIP_ENTRIES or total_bytes > MAX_ZIP_TOTAL_BYTES:
+                if count > MAX_ZIP_ENTRIES or info.file_size > MAX_ZIP_TOTAL_BYTES:
                     print(f"UYARI: Arşiv güvenlik sınırını aştı, atlandı: {target.name}", file=sys.stderr)
                     return False
                 dest = (root / rel).resolve()
@@ -700,8 +713,15 @@ def _safe_extract_zip(target: Path, unzip_dir: Path) -> bool:
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 with zf.open(info) as src, dest.open("wb") as out:
                     while chunk := src.read(65536):
+                        total_bytes += len(chunk)
+                        if total_bytes > MAX_ZIP_TOTAL_BYTES:
+                            out.close()
+                            with contextlib.suppress(OSError):
+                                dest.unlink()
+                            print(f"UYARI: Arşiv güvenlik sınırını aştı, atlandı: {target.name}", file=sys.stderr)
+                            return False
                         out.write(chunk)
-    except (zipfile.BadZipFile, RuntimeError, OSError) as exc:
+    except (zipfile.BadZipFile, zlib.error, EOFError, RuntimeError, OSError) as exc:
         print(f"UYARI: Arşiv açılamadı ({target.name}: {type(exc).__name__}), atlandı.", file=sys.stderr)
         return False
     return True
@@ -730,6 +750,12 @@ def _expand_input_files(inputs: list[Path], work_dir: Path, max_zip_depth: int =
                     raw_files.append(child)
         elif target.suffix.lower() == ".zip":
             if zip_depth > max_zip_depth:
+                return
+            if zip_counter >= MAX_TOTAL_ZIPS:
+                print(
+                    f"UYARI: Maksimum arşiv sayısına ({MAX_TOTAL_ZIPS}) ulaşıldı, atlandı: {target.name}",
+                    file=sys.stderr,
+                )
                 return
             zip_counter += 1
             unzip_dir = work_dir / f"unzip_{zip_counter}"
@@ -1078,9 +1104,19 @@ def load_model_ranking(path: Path) -> dict | None:
 def save_model_ranking(ranking: dict, path: Path) -> None:
     """Persist per-PC benchmark ranking JSON atomically."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(ranking, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(path)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent, prefix=f".{path.stem}.", suffix=".tmp", delete=False
+        ) as fh:
+            tmp_path = Path(fh.name)
+            fh.write(json.dumps(ranking, ensure_ascii=False, indent=2) + "\n")
+        tmp_path.replace(path)
+    except Exception:
+        if tmp_path is not None:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink()
+        raise
 
 
 def _pick_from_ranking(
@@ -1806,24 +1842,38 @@ def build_df(
 
 
 def _safe_xlsx_value(val: object) -> object:
-    """Convert Decimal to float for openpyxl and guard strings against formula injection."""
+    """Convert finite Decimal to float for openpyxl and guard formula-like strings."""
     if isinstance(val, Decimal):
+        if not val.is_finite():
+            raise ValueError(f"Sonlu olmayan Decimal Excel'e yazılamaz: {val!r}")
         return float(val)
-    if isinstance(val, str) and val and val[0] in ("=", "+", "-", "@"):
+    if isinstance(val, str) and val and val != "-" and val[0] in ("=", "+", "-", "@", "\t", "\r"):
         return f"'{val}"
     return val
 
 
 def write_xlsx(rows: list[dict[str, object]], out: Path) -> None:
-    """Write Luca 'Fiş Aktarım Şablon' sheet with pre-sized column widths."""
+    """Write Luca 'Fiş Aktarım Şablon' sheet with literal string typing and pre-sized column widths."""
+    if out.is_dir():
+        raise IsADirectoryError(f"Çıktı yolu bir klasör olamaz: {out}")
     out.parent.mkdir(parents=True, exist_ok=True)
     wb = openpyxl.Workbook()
     ws = wb.active
     assert ws is not None
     ws.title = "Fiş Aktarım Şablon"
     ws.append(COLS)
-    for rec in rows:
-        ws.append([_safe_xlsx_value(rec[c]) for c in COLS])
+    for r_idx, rec in enumerate(rows, start=2):
+        for c_idx, col_name in enumerate(COLS, start=1):
+            val = rec[col_name]
+            if isinstance(val, Decimal):
+                if not val.is_finite():
+                    raise ValueError(f"Sonlu olmayan Decimal Excel'e yazılamaz: {val!r}")
+                ws.cell(row=r_idx, column=c_idx, value=float(val))
+            elif isinstance(val, str):
+                cell = ws.cell(row=r_idx, column=c_idx, value=val)
+                cell.data_type = "s"
+            else:
+                ws.cell(row=r_idx, column=c_idx, value=val)
     widths = {
         "A": 16,
         "B": 12,
@@ -2066,6 +2116,14 @@ def run_round1_llm_stage(
     return items, skipped
 
 
+def _safe_input(prompt: str) -> str:
+    """Read interactive input safely, returning empty string on EOF."""
+    try:
+        return input(prompt)
+    except EOFError:
+        return ""
+
+
 def should_run_round2(skipped_docs: list[tuple[dict, str]], args: argparse.Namespace) -> bool:
     if args.round2 == "auto":
         return True
@@ -2073,7 +2131,7 @@ def should_run_round2(skipped_docs: list[tuple[dict, str]], args: argparse.Names
         return False
     if sys.stdin.isatty():
         ans = (
-            input(
+            _safe_input(
                 f"\n{len(skipped_docs)} atlanan belge Tur 2 ({args.r2_model} Vision, "
                 f"max {args.r2_timeout:.0f}s/belge) ile yeniden işlensin mi? [e/H]: "
             )
@@ -2210,7 +2268,7 @@ def export_outputs(items: list[dict], manual_docs: list[dict], cfg: dict, args: 
         dedupe = getattr(args, "dedupe", False)
         if not dedupe and not args.allow_duplicates:
             choice = (
-                input("\nMükerrerler çıkarılıp devam edilsin mi? [c=çıkar / d=tümünü dahil et / I=iptal]: ")
+                _safe_input("\nMükerrerler çıkarılıp devam edilsin mi? [c=çıkar / d=tümünü dahil et / I=iptal]: ")
                 .strip()
                 .lower()
                 if sys.stdin.isatty()
@@ -2497,7 +2555,7 @@ def interactive_review_loop(
     json_out = Path(args.save_json).expanduser().resolve() if args.save_json else out.with_suffix(".json")
     cat_help = ", ".join(f"{k}={v['hesap']}" for k, v in cfg["kategoriler"].items())
     while items:
-        reply = input(
+        reply = _safe_input(
             f"\nDüzeltme için yazın ({cat_help}; örn. '19=yemek_ikram', '22 sil' veya serbest metin) [Enter=tamam]: "
         ).strip()
         if not reply:
@@ -2619,6 +2677,14 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     p.add_argument("--no-advise", action="store_true", help="Sonunda AI olağandışı kalem danışma/düzeltme adımını atla")
     p.add_argument("--ocr-worker", action="store_true", help=argparse.SUPPRESS)
     args = p.parse_args(argv)
+    if args.ocr_limit <= 0:
+        p.error("--ocr-limit pozitif bir tamsayı olmalıdır.")
+    if args.ocr_timeout is not None and args.ocr_timeout <= 0:
+        p.error("--ocr-timeout pozitif olmalıdır.")
+    if args.r1_llm_timeout <= 0:
+        p.error("--r1-llm-timeout pozitif olmalıdır.")
+    if args.r2_timeout <= 0:
+        p.error("--r2-timeout pozitif olmalıdır.")
     if (
         not args.ocr_worker
         and not args.init_config
@@ -2671,7 +2737,7 @@ def _maybe_run_intro_benchmark(args: argparse.Namespace, cfg: dict, ranking_path
         return ranking
     if sys.stdin.isatty() and (args.r1_model == "auto" or args.r2_model == "auto"):
         ans = (
-            input(
+            _safe_input(
                 "\nBu PC'de kayıtlı model sıralaması yok. İlk kurulum testi "
                 "(sentetik fiş ile hızlı doğruluk/hız testi) çalıştırılsın mı? [e/H]: "
             )
@@ -2817,12 +2883,17 @@ def main(argv: list[str]) -> int:
 
     if args.init_config:
         target = Path(args.init_config).expanduser().resolve()
+        if target.is_dir():
+            raise SystemExit(f"Yapılandırma yolu bir klasör olamaz: {target}")
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(json.dumps(DEFAULT_CONFIG, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         print(f"OK  Örnek şirket yapılandırması oluşturuldu: {target}")
         return 0
 
-    cfg = load_config(args.config)
+    try:
+        cfg = load_config(args.config)
+    except (OSError, json.JSONDecodeError) as exc:
+        raise SystemExit(f"Yapılandırma okunamadı ({args.config}): {exc}") from exc
     ranking_path = Path(args.ranking_file).expanduser().resolve()
     ranking = _maybe_run_intro_benchmark(args, cfg, ranking_path)
     if args.benchmark:
@@ -2844,8 +2915,14 @@ def main(argv: list[str]) -> int:
     manual_docs: list[dict] = []
 
     if args.from_json:
-        loaded = json.loads(Path(args.from_json).expanduser().read_text(encoding="utf-8"))
+        from_path = Path(args.from_json).expanduser()
+        try:
+            loaded = json.loads(from_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise SystemExit(f"JSON dosyası okunamadı ({from_path}): {exc}") from exc
         items = loaded["items"] if isinstance(loaded, dict) and "items" in loaded else loaded
+        if not isinstance(items, list) or not all(isinstance(it, dict) for it in items):
+            raise SystemExit(f"Geçersiz JSON biçimi ({from_path}): fiş listesi bekleniyordu.")
         hints_by_file: dict[str, str] = {}
     else:
         input_paths = [Path(x).expanduser().resolve() for x in args.inputs]
